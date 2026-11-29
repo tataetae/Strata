@@ -398,7 +398,12 @@ public:
         auto touch_buffer = [&](const strata::core::ConversationBuffer& buf) {
             if (!left) return;
             const size_t take = buf.size() < left ? buf.size() : left;
-            buf.prefetch_pages(take);
+            // madvise(MADV_POPULATE_READ), not a byte-touching loop: a parked conversation's
+            // segments are UNMAPPED once they are freed (each segment is its own mmap), and a
+            // stale touch of one is a SIGSEGV that kills the engine - the crash of 2026-11-29
+            // 06:32 and 06:57, both in this function.  madvise returns an error for a range
+            // that is not mapped, so a stale entry costs the warming and nothing else.
+            buf.populate_pages(take);
             left -= take;
         };
         auto touch_kv = [&](const strata::core::ConversationKv& k) {
@@ -408,10 +413,9 @@ public:
         auto touch_vector = [&](const std::vector<uint8_t>& v) {
             if (!left) return;
             const size_t take = v.size() < left ? v.size() : left;
-            for (size_t i = 0; i < take; i += 4096) {
-                static volatile uint8_t sink = 0;
-                sink = static_cast<uint8_t>(sink + v[i]);
-            }
+            // The same, for the checkpoint's running state (a >= 8 MiB vector is mmap'd, so a
+            // freed one is unmapped and a byte-touch of it is a SIGSEGV).
+            strata::core::populate_read(v.data(), take);
             left -= take;
         };
         auto touch_checkpoint = [&](const ConversationCheckpoint& c) {

@@ -18,6 +18,41 @@
 
 namespace strata::core {
 
+/// Read a byte range back into RAM WITHOUT faulting in the process.
+///
+/// madvise(MADV_POPULATE_READ) populates the page tables for a range: a swapped-out anonymous
+/// page is read back from the swap, exactly like a fault would do, but the kernel walks the
+/// range with pinned pages and RETURNS AN ERROR for a range that is not mapped - it never
+/// raises a signal.
+///
+/// That difference is the whole point: a byte-touching loop raises SIGSEGV on an unmapped page,
+/// and a parked conversation's buffers are UNMAPPED when they are freed (a >= 8 MiB vector is
+/// mmap'd, and so is every ConversationBuffer segment).  A stale touch of a freed buffer is
+/// therefore a fatal signal, not garbage - the crash of 2026-11-29 06:32 and 06:57, both in
+/// ConversationCache::prefetch.
+///
+/// The range is clipped to whole pages INSIDE [data, data+bytes): a page that is only partly
+/// the caller's is left alone, so the call never touches a byte it does not own.
+///
+/// Returns true when the kernel populated the range.
+inline bool populate_read(const void* data, size_t bytes) {
+    if (!data || !bytes) return false;
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+    const uintptr_t page = 4096;
+    const uintptr_t begin = (reinterpret_cast<uintptr_t>(data) + page - 1) & ~(page - 1);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(data) + bytes) & ~(page - 1);
+    if (end <= begin) return false;
+    return madvise(reinterpret_cast<void*>(begin), static_cast<size_t>(end - begin),
+                   MADV_POPULATE_READ) == 0;
+#else
+    static volatile uint8_t sink = 0;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; i += 4096) sink = static_cast<uint8_t>(sink + p[i]);
+    (void)sink;
+    return true;
+#endif
+}
+
 // Snapshot-owned host storage. Appending never relocates existing payloads;
 // only the small segment directory can move. No sharing or copy-on-write is
 // needed because a parked image and its retained active buffers have one owner.
@@ -145,6 +180,20 @@ public:
             return left > 0;   // stop when the budget is spent
         });
     }
+    /// The same page-in, but through madvise(MADV_POPULATE_READ): the pages come back from the
+    /// swap and a range that is not mapped returns an error instead of raising SIGSEGV.  This is
+    /// the one the conversation cache's prefetch uses - it runs in the engine's CONTROL path, and
+    /// a crash there kills the engine (and with it the whole conversation cache).
+    bool populate_pages(size_t max_bytes) const {
+        size_t left = max_bytes;
+        for (const auto& segment : segments_) {
+            if (!left) break;
+            const size_t take = segment.size() < left ? segment.size() : left;
+            if (take) segment.populate();
+            left -= take;
+        }
+        return left == 0;
+    }
     bool read(void* target, size_t offset, size_t count) const {
         return visit(offset, count, [&](const uint8_t* p, size_t n, size_t at) {
             std::memcpy(static_cast<uint8_t*>(target) + at - offset, p, n);
@@ -240,6 +289,9 @@ public:
           size_ = n > cap_ ? cap_ : n;
       }
     void clear() { size_ = 0; }
+    /// Read this segment's pages back into RAM without faulting in the process (see
+    /// populate_read): a freed segment is unmapped, and a touch of it is a SIGSEGV.
+    bool populate() const { return p_ && cap_ && populate_read(p_, cap_ & ~(size_t) 4095); }
 private:
     void release() {
         if (base_) {
