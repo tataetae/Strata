@@ -22,6 +22,7 @@
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
+#include "strata/core/crash_note.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -3209,6 +3210,65 @@ static void strata_fault_handler(int sig, siginfo_t* info, void*) {
     const int len = std::snprintf(note, sizeof note, "\nstrata: fatal signal %d at %p\n", sig,
                                   info ? info->si_addr : nullptr);
     if (len > 0) (void)!::write(STDERR_FILENO, note, (size_t)len);
+    // What the engine was doing: a crash inside the CUDA driver says only that it
+    // dereferenced an unmapped page, not which of the engine's host buffers it was.
+    const char* doing = strata::core::crash_note_text();
+    if (doing != nullptr && doing[0] != '\0') {
+        char line[640];
+        const int l = std::snprintf(line, sizeof line, "strata: the engine was doing: %s\n", doing);
+        if (l > 0) (void)!::write(STDERR_FILENO, line, (size_t)l);
+    }
+    // The mapping around the fault address: it names the buffer (its size, and its owner).
+    if (info != nullptr && info->si_addr != nullptr) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
+        const int fd = ::open("/proc/self/maps", O_RDONLY);
+        if (fd >= 0) {
+            char buf[65536];
+            const ssize_t got = ::read(fd, buf, sizeof buf - 1);
+            ::close(fd);
+            if (got > 0) {
+                buf[got] = '\0';
+                const char* p = buf;
+                const char* keep = buf;
+                while (*p != '\0') {
+                    const char* eol = std::strchr(p, '\n');
+                    const size_t len = eol ? static_cast<size_t>(eol - p) : std::strlen(p);
+                    unsigned long long lo = 0, hi = 0;
+                    if (std::sscanf(p, "%llx-%llx", &lo, &hi) == 2 && at >= lo && at < hi) {
+                        const char head[] = "strata: the fault address is in:\n";
+                        (void)!::write(STDERR_FILENO, head, sizeof head - 1);
+                        const char* back = keep;
+                        for (int i = 0; i < 2 && back < p; ++i) {
+                            const char* nx = std::strchr(back, '\n');
+                            if (nx == nullptr || nx >= p) break;
+                            back = nx + 1;
+                        }
+                        for (const char* q = back; ; ) {
+                            const char* stop = std::strchr(q, '\n');
+                            const size_t l2 = stop ? static_cast<size_t>(stop - q) : std::strlen(q);
+                            (void)!::write(STDERR_FILENO, q, l2);
+                            (void)!::write(STDERR_FILENO, "\n", 1);
+                            if (stop == nullptr) break;
+                            q = stop + 1;
+                            if (q > p + len) break;
+                        }
+                        const char* after = eol ? eol + 1 : p + len;
+                        for (int i = 0; i < 2 && *after != '\0'; ++i) {
+                            const char* stop = std::strchr(after, '\n');
+                            const size_t l2 = stop ? static_cast<size_t>(stop - after) : std::strlen(after);
+                            (void)!::write(STDERR_FILENO, after, l2);
+                            (void)!::write(STDERR_FILENO, "\n", 1);
+                            if (stop == nullptr) break;
+                            after = stop + 1;
+                        }
+                        break;
+                    }
+                    keep = eol ? eol + 1 : p + len;
+                    p = keep;
+                }
+            }
+        }
+    }
     ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
     ::_exit(139);
 }
@@ -11615,6 +11675,14 @@ int main(int argc, char** argv) {
         // into the parked image instead of being copied); a background allocation then refills STRATA_CKPT_POOL
         std::function<bool(const ConvCheckpoint&)> park_drops;
         std::future<void> pool_refill;
+        // The refill's future is assigned from TWO threads: the main thread's park and the read
+        // thread's park (the BYIELD gives way to a waiting request and parks the slot's
+        // conversation from the read thread).  Two threads assigning one std::future destroy the
+        // same shared state twice: the waiter inside it faults in the futex wake - the SIGSEGV of
+        // 2026-11-29 07:41 (the engine was doing "park: the snapshot save", in a read thread,
+        // inside a mutex unlock).  The future's own mutex lives inside the state it destroys, so
+        // it has to be guarded from the OUTSIDE.
+        std::mutex pool_refill_mu;
         // STRATA_CKPT_POOL_READY=N (with STRATA_CKPT_POOL): the pool holds N checkpoints whose vectors already have the
         // session's sizes (the ones conversation_checkpoint_save resizes to, so a pooled one is never resized) with their
         // pages in: a fresh 118 MB vector costs ~40 ms of page faults at a save.  Topped up on a background thread, off the
@@ -11625,6 +11693,8 @@ int main(int argc, char** argv) {
             if (ckpt_pool_ready_env() == 0 || !ckpt_pool.on() || !stages.empty()) return;
             const ConvStateSizes pool_z = conv_state_sizes(g, ss);
             if (pool_z.gdn == 0) return;
+            // One thread at a time owns the future (see pool_refill_mu above).
+            std::lock_guard<std::mutex> lk(pool_refill_mu);
             if (pool_refill.valid() && pool_refill.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
             const size_t have = ckpt_pool.held();
             if (have >= ckpt_pool_ready_env()) return;
@@ -13808,6 +13878,7 @@ int main(int argc, char** argv) {
             return true;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+    strata::core::crash_note("copy_to_slot: the K/V copy into slot %d", b);
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
@@ -13867,6 +13938,7 @@ int main(int argc, char** argv) {
         // conversation an idle slot holds reads on from there.  Every stage, the same calls.
         // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
+    strata::core::crash_note("copy_from_slot: the K/V copy out of slot %d", b);
             // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/crash_note.hpp"
 
 #include <algorithm>
 #include <array>
@@ -378,6 +379,7 @@ public:
             for (size_t k = 0; k < n; ++k) if (ids[k] != prompt[k]) return 0;
             return (int64_t)n;
         };
+        strata::core::crash_note("prefetch: matching %zu parked conversations", entries_.size());
         for (size_t i = 0; i < entries_.size(); ++i) {
             const SavedConversation& e = entries_[i];
             const int64_t n = prefix_len(e.live.ids);
@@ -394,10 +396,22 @@ public:
         // would stall every other request for minutes.  A prefetch is an optimisation, so a
         // partial one is still worth having.
         constexpr size_t kPrefetchBytes = 256ull * 1024 * 1024;
+        // The page warming is ON by default (STRATA_PREFETCH_PAGES=0 turns it off).  The
+        // warming reads the parked conversation's pages back from the NVMe swap, so the restore
+        // that follows is a RAM-speed copy.  It warms with madvise(MADV_POPULATE_READ) and not
+        // with a byte-touching loop: a byte-touch of a freed (unmapped) buffer is a SIGSEGV
+        // (the crash of 2026-11-29 06:32 and 06:57, both in this function), while madvise
+        // returns an error for a range that is not mapped.
+        static const bool warm_pages = [] {
+            const char* v = std::getenv("STRATA_PREFETCH_PAGES");
+            return !(v && v[0] == '0');      // ON by default; STRATA_PREFETCH_PAGES=0 turns it off
+        }();
+        if (!warm_pages) return (int64_t)e.live.ids.size();
         size_t left = kPrefetchBytes;
         auto touch_buffer = [&](const strata::core::ConversationBuffer& buf) {
             if (!left) return;
             const size_t take = buf.size() < left ? buf.size() : left;
+            strata::core::crash_note("prefetch: the entry %zu's K/V segment (%zu bytes)", best_i, take);
             // madvise(MADV_POPULATE_READ), not a byte-touching loop: a parked conversation's
             // segments are UNMAPPED once they are freed (each segment is its own mmap), and a
             // stale touch of one is a SIGSEGV that kills the engine - the crash of 2026-11-29
@@ -413,6 +427,7 @@ public:
         auto touch_vector = [&](const std::vector<uint8_t>& v) {
             if (!left) return;
             const size_t take = v.size() < left ? v.size() : left;
+            strata::core::crash_note("prefetch: the entry %zu's running state (%zu bytes)", best_i, take);
             // The same, for the checkpoint's running state (a >= 8 MiB vector is mmap'd, so a
             // freed one is unmapped and a byte-touch of it is a SIGSEGV).
             strata::core::populate_read(v.data(), take);
