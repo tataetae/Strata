@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 import time
+from typing import Optional
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -149,6 +150,42 @@ def prefix_captures() -> dict:
     with _PREFIX_LOCK:
         return dict(PREFIX)
 
+class ProgressScanner:
+    """Finds the engine's prompt-progress chunk in the SSE stream the proxy relays.
+
+    The engine sends ``{"prompt_progress": {"total": N, "cache": N, "processed": N}}`` while it
+    reads a long prompt: the total, the part it reused from the conversation cache and the part it
+    had to read fresh.  That is the only per-request answer to "how much of this chat was cached?",
+    so the proxy records it against the request it belongs to.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+
+    def feed(self, text: str) -> Optional[dict]:
+        """The progress payload in this piece of the stream, or None."""
+        self._buffer += text
+        if len(self._buffer) > 1 << 20:
+            self._buffer = self._buffer[-65536:]
+        found = None
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]" or '"prompt_progress"' not in payload:
+                continue
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                continue
+            progress = chunk.get("prompt_progress")
+            if isinstance(progress, dict):
+                found = progress
+        return found
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "StrataClamp/1.0"
@@ -234,10 +271,14 @@ class Handler(BaseHTTPRequestHandler):
         view = REGISTRY.view() if REGISTRY else {"reading": [], "generating": []}
         view.setdefault("status", "healthy" if REGISTRY else "unavailable")
         view["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        for item in view.get("reading") or []:
+        # the rows are oldest-first, so a row's position IS its place in the queue: how many
+        # requests are ahead of that chat.
+        for index, item in enumerate(view.get("reading") or []):
             item["tag"] = self._tag(item.get("phase") or "", True)
+            item["position"] = index + 1
         for item in view.get("generating") or []:
             item["tag"] = self._tag(item.get("phase") or "", False)
+        view["queue_depth"] = len(view.get("reading") or [])
         view["engine"] = self._engine_state()
         view["prefixes"] = {p: len(b) for p, b in prefix_captures().items()}
         body = json.dumps(view, default=str).encode()
@@ -344,12 +385,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         try:
+            scanner = ProgressScanner() if reg_key else None
             while True:
                 chunk = resp.read(8192)
                 if not chunk:
                     break
                 if reg_key:
                     REGISTRY.first_byte(reg_key)
+                    if scanner is not None:
+                        progress = scanner.feed(chunk.decode("utf-8", "replace"))
+                        # The engine publishes ONE prompt read for the whole engine and flags the
+                        # chunk when that read is not this request's ("global": true).  A foreign
+                        # read's split is another chat's, so it is never recorded here.
+                        if progress and not progress.get("global"):
+                            REGISTRY.progress(reg_key, progress.get("total") or 0,
+                                              progress.get("cache") or 0,
+                                              progress.get("processed") or 0)
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
