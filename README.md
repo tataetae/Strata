@@ -24,6 +24,22 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+## ⚠️ This fork: read `docs/LOCAL-FORK.md` before pulling upstream
+
+This is **Clara's fork** of Strata (the box `clara-ai-server`, 4× RTX 3060). It runs a
+patched engine: a crash-fixed conversation cache, a swap-backed parking partition, the
+prompt-progress/prefetch path, and the measured prefill shape (**545 tok/s** cold read on
+four 3060s).
+
+* **What is ours, what breaks without it, and the prefill work:** **[`docs/LOCAL-FORK.md`](docs/LOCAL-FORK.md)**
+* The box's state, decisions and tooling: **[`docs/hermes/README.md`](docs/hermes/README.md)**
+* The full operational record: **[`docs/hermes/AGENTS.md`](docs/hermes/AGENTS.md)**
+
+The upstream tree is thousands of commits ahead of the 0.1.56 tree this box runs, so a
+`git pull` will overwrite the patches below unless they are re-applied. Upstream still
+has two of the crashes we fixed (the checkpoint pool's overflow, and a conversation cache
+with no lock).
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

@@ -3,6 +3,21 @@
 Everything needed to rebuild this box's Hermes setup after a reset.
 Written 2026-11-21, after the v0.23.3 merge and the GPU3 hardware failure.
 
+## The branches on the fork (tataetae/Strata)
+
+| branch | what it is |
+|---|---|
+| `clara/nan-scope` | **the live engine's C++ source of record**: the 0.1.56 tree with our C++ patches (the crash fixes, the huge-page parking partition, the scoped #879 guard, the prefetch). The live binary is built here: `make -C build-cuda strata`. |
+| `clara/hermes-state` | **this directory**: the state, the record, the tooling, the serve layer (Python), the profiles and the deployed binary. |
+| `clara/prefill-main` | the **staged** port of upstream PR #269 (`--prefill-main`). Not live: it fails on this box (the main card's 5 GiB expert cache would have to host the prompt buffers for all 48 layers). |
+| `clara/engine-0.1.56` | the 0.1.56 base with the first round of our patches. Superseded by `clara/nan-scope`. |
+
+**The box runs a mix**: the 0.1.56 C++ binary (`strata-src/engine/strata`, copied from the
+build in `strata-0.1.56`) with this tree's Python serve layer (`strata-src/serve/server.py`).
+
+**Before pulling upstream, read [`../LOCAL-FORK.md`](../LOCAL-FORK.md)** — it lists every
+patch that is ours, what it does, the measured effect, and what breaks without it.
+
 ## What this directory holds
 
 | file | what it is |
