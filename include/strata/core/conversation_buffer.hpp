@@ -3,12 +3,16 @@
 #include "strata/core/progress.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -35,22 +39,62 @@ namespace strata::core {
 /// the caller's is left alone, so the call never touches a byte it does not own.
 ///
 /// Returns true when the kernel populated the range.
+inline bool range_is_mapped(const void* data, size_t bytes) {
+    /// Is this range mapped at all?  A freed buffer is NOT: a vector of >= 8 MiB is served by
+    /// mmap, so freeing one unmaps it, and so is every ConversationBuffer segment.
+#if defined(__linux__)
+    static std::mutex mu;
+    static std::string maps;
+    static std::chrono::steady_clock::time_point at{};
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(mu);
+    if (maps.empty() || now - at > std::chrono::seconds(1)) {
+        if (FILE* f = std::fopen("/proc/self/maps", "rb")) {
+            maps.clear();
+            char buf[8192];
+            size_t got = 0;
+            while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) maps.append(buf, got);
+            std::fclose(f);
+            at = now;
+        }
+    }
+    if (maps.empty()) return true;   // no maps to check: do not block the caller
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t hi = lo + bytes;
+    size_t pos = 0;
+    while (pos < maps.size()) {
+        const size_t eol = maps.find('\n', pos);
+        if (eol == std::string::npos) break;
+        const char* line = maps.c_str() + pos;
+        unsigned long long a = 0, b = 0;
+        if (std::sscanf(line, "%llx-%llx", &a, &b) == 2) {
+            if (lo >= a && hi <= b) return true;
+            if (lo < b && hi > a) return false;   // it straddles a hole
+        }
+        pos = eol + 1;
+    }
+    return false;
+#else
+    (void)data; (void)bytes;
+    return true;
+#endif
+}
+
 inline bool populate_read(const void* data, size_t bytes) {
     if (!data || !bytes) return false;
-#if defined(__linux__) && defined(MADV_POPULATE_READ)
-    const uintptr_t page = 4096;
-    const uintptr_t begin = (reinterpret_cast<uintptr_t>(data) + page - 1) & ~(page - 1);
-    const uintptr_t end = (reinterpret_cast<uintptr_t>(data) + bytes) & ~(page - 1);
-    if (end <= begin) return false;
-    return madvise(reinterpret_cast<void*>(begin), static_cast<size_t>(end - begin),
-                   MADV_POPULATE_READ) == 0;
-#else
+    // Only a MAPPED range may be touched: a byte-read of an unmapped page is a SIGSEGV (the
+    // crash of 2026-11-29 06:32 and 06:57, both in the conversation cache's prefetch).
+    if (!range_is_mapped(data, bytes)) return false;
+    // The touch itself is a plain read: the kernel faults the page in, and a swap-backed page
+    // comes back from the swap - exactly what the copy that follows would do, only earlier.
+    // It must NOT be madvise(MADV_POPULATE_READ): that migrates the page, and the CUDA driver
+    // may have it PINNED for an in-flight copy - the driver then writes into the old page and
+    // the engine dies inside cuMemcpyAsync (the crash of 2026-11-29 08:04).
     static volatile uint8_t sink = 0;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < bytes; i += 4096) sink = static_cast<uint8_t>(sink + p[i]);
     (void)sink;
     return true;
-#endif
 }
 
 // Snapshot-owned host storage. Appending never relocates existing payloads;
