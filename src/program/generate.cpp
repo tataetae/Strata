@@ -3203,6 +3203,80 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 // so its last lines can be lost and the crash cannot be localised from them.  The handler
 // changes nothing about the crash - it only names it (measured 2026-11-29 02:07 and 02:25:
 // two SIGSEGVs, both in libc, both on the copy of a 232k-token conversation into a slot).
+// The mapping around a fault address: what kind of region it was, and whether it is mapped at
+// all.  A fault in a FREED region (a trimmed heap, an unmapped mmap) is the signature of a
+// use-after-free, and the mapping just below it says what the region was.
+static void strata_print_fault_mapping(const void* addr) {
+    if (addr == nullptr) return;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(addr);
+    const int fd = ::open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return;
+    static char buf[1 << 20];
+    size_t total = 0;
+    for (;;) {
+        const ssize_t got = ::read(fd, buf + total, sizeof buf - 1 - total);
+        if (got <= 0) break;
+        total += static_cast<size_t>(got);
+        if (total + 1 >= sizeof buf) break;
+    }
+    ::close(fd);
+    if (total == 0) return;
+    buf[total] = '\0';
+    const char* p = buf;
+    const char* keep = buf;
+    const char* below = nullptr;
+    unsigned long long below_hi = 0;
+    while (*p != '\0') {
+        const char* eol = std::strchr(p, '\n');
+        const size_t len = eol ? static_cast<size_t>(eol - p) : std::strlen(p);
+        unsigned long long lo = 0, hi = 0;
+        if (std::sscanf(p, "%llx-%llx", &lo, &hi) == 2) {
+            if (hi <= at && hi >= below_hi) { below_hi = hi; below = p; }
+            if (at >= lo && at < hi) {
+                const char head[] = "strata: the fault address is in:\n";
+                (void)!::write(STDERR_FILENO, head, sizeof head - 1);
+                const char* back = keep;
+                for (int i = 0; i < 2 && back < p; ++i) {
+                    const char* nx = std::strchr(back, '\n');
+                    if (nx == nullptr || nx >= p) break;
+                    back = nx + 1;
+                }
+                for (const char* q = back; ; ) {
+                    const char* stop = std::strchr(q, '\n');
+                    const size_t l2 = stop ? static_cast<size_t>(stop - q) : std::strlen(q);
+                    (void)!::write(STDERR_FILENO, q, l2);
+                    (void)!::write(STDERR_FILENO, "\n", 1);
+                    if (stop == nullptr) break;
+                    q = stop + 1;
+                    if (q > p + len) break;
+                }
+                const char* after = eol ? eol + 1 : p + len;
+                for (int i = 0; i < 2 && *after != '\0'; ++i) {
+                    const char* stop = std::strchr(after, '\n');
+                    const size_t l2 = stop ? static_cast<size_t>(stop - after) : std::strlen(after);
+                    (void)!::write(STDERR_FILENO, after, l2);
+                    (void)!::write(STDERR_FILENO, "\n", 1);
+                    if (stop == nullptr) break;
+                    after = stop + 1;
+                }
+                return;
+            }
+        }
+        keep = eol ? eol + 1 : p + len;
+        p = keep;
+    }
+    if (below != nullptr) {
+        // NOT mapped: the object was freed and the region unmapped (a trimmed heap, an unmapped
+        // mmap).  The mapping just below it says what kind of region it was.
+        const char head[] = "strata: the fault address is NOT mapped; the nearest mapping below it:\n";
+        (void)!::write(STDERR_FILENO, head, sizeof head - 1);
+        const char* stop = std::strchr(below, '\n');
+        const size_t l2 = stop ? static_cast<size_t>(stop - below) : std::strlen(below);
+        (void)!::write(STDERR_FILENO, below, l2);
+        (void)!::write(STDERR_FILENO, "\n", 1);
+    }
+}
+
 static void strata_fault_handler(int sig, siginfo_t* info, void*) {
     void* frames[64];
     const int n = ::backtrace(frames, 64);
@@ -3220,54 +3294,7 @@ static void strata_fault_handler(int sig, siginfo_t* info, void*) {
     }
     // The mapping around the fault address: it names the buffer (its size, and its owner).
     if (info != nullptr && info->si_addr != nullptr) {
-        const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
-        const int fd = ::open("/proc/self/maps", O_RDONLY);
-        if (fd >= 0) {
-            char buf[65536];
-            const ssize_t got = ::read(fd, buf, sizeof buf - 1);
-            ::close(fd);
-            if (got > 0) {
-                buf[got] = '\0';
-                const char* p = buf;
-                const char* keep = buf;
-                while (*p != '\0') {
-                    const char* eol = std::strchr(p, '\n');
-                    const size_t len = eol ? static_cast<size_t>(eol - p) : std::strlen(p);
-                    unsigned long long lo = 0, hi = 0;
-                    if (std::sscanf(p, "%llx-%llx", &lo, &hi) == 2 && at >= lo && at < hi) {
-                        const char head[] = "strata: the fault address is in:\n";
-                        (void)!::write(STDERR_FILENO, head, sizeof head - 1);
-                        const char* back = keep;
-                        for (int i = 0; i < 2 && back < p; ++i) {
-                            const char* nx = std::strchr(back, '\n');
-                            if (nx == nullptr || nx >= p) break;
-                            back = nx + 1;
-                        }
-                        for (const char* q = back; ; ) {
-                            const char* stop = std::strchr(q, '\n');
-                            const size_t l2 = stop ? static_cast<size_t>(stop - q) : std::strlen(q);
-                            (void)!::write(STDERR_FILENO, q, l2);
-                            (void)!::write(STDERR_FILENO, "\n", 1);
-                            if (stop == nullptr) break;
-                            q = stop + 1;
-                            if (q > p + len) break;
-                        }
-                        const char* after = eol ? eol + 1 : p + len;
-                        for (int i = 0; i < 2 && *after != '\0'; ++i) {
-                            const char* stop = std::strchr(after, '\n');
-                            const size_t l2 = stop ? static_cast<size_t>(stop - after) : std::strlen(after);
-                            (void)!::write(STDERR_FILENO, after, l2);
-                            (void)!::write(STDERR_FILENO, "\n", 1);
-                            if (stop == nullptr) break;
-                            after = stop + 1;
-                        }
-                        break;
-                    }
-                    keep = eol ? eol + 1 : p + len;
-                    p = keep;
-                }
-            }
-        }
+        strata_print_fault_mapping(info->si_addr);
     }
     ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
     ::_exit(139);
@@ -11706,6 +11733,7 @@ int main(int argc, char** argv) {
             pool_refill = std::async(std::launch::async, [&ckpt_pool, want = ckpt_pool_ready_env() - have, z = pool_z,
                                                           layers = (size_t) std::max<int64_t>(ss.qsa_alloc, 0),
                                                           ple = ss.ple_hist != nullptr] {
+                  strata::core::crash_note("the checkpoint pool's refill task");
                 StageThreads::spread_current_thread();   // (a thread the host starts inherits its one CPU: aux_cpus.hpp)
                 for (size_t k = 0; k < want; ++k) {
                     ConvCheckpoint c;
@@ -17121,6 +17149,7 @@ int main(int argc, char** argv) {
                         bell_cv.notify_one();
                     };
                     bells.th = std::thread([&] {
+                            strata::core::crash_note("the prompt read (the reader thread)");
                         conc_thread_cpus();
                         auto any_busy = [&] {
                             for (int k = 0; k < n_pipe; ++k)
