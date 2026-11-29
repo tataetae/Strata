@@ -11564,7 +11564,9 @@ int main(int argc, char** argv) {
         // read by the READ thread (the BYIELD copies the chain into the slot it gives way to).  A push_back
         // can reallocate the vector, so the reader could walk a freed buffer - and a freed buffer of
         // >= 8 MiB is UNMAPPED, so the read is a SIGSEGV, not garbage.  One mutex for both sides.
-        std::recursive_mutex chain_mu;
+        // The same reason as part_mu below: a thread from an earlier request can still be
+        // running and can touch the chain's lock.  A static outlives every request.
+        static std::recursive_mutex chain_mu;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
         strata::prefill::KvaFloorRegistry kva_floors;
@@ -12031,8 +12033,18 @@ int main(int argc, char** argv) {
         // the crash of 2026-11-29 09:50).
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
 
-        std::mutex part_mu;
-        std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
+        // The stage threads call this request's callback (on_stage_chunk), and a thread from an
+        // EARLIER request can still be running when this request starts: the prefill's stage
+        // tasks are joined by the pipeline's drain, and a read that ends early (an error, a
+        // cancellation) can leave one behind.  Such a thread calls the callback it was given -
+        // the PREVIOUS request's, which captures the previous request's mutex.  If that mutex is
+        // gone, the thread faults in the unlock: a SIGSEGV in a mutex unlock, in a spawned
+        // thread, with the fault address just past the end of the heap (the crash of
+        // 2026-11-29 10:45).  So the mutex (and the map it guards) OUTLIVE every request: a
+        // function-local static does.  The map is cleared per request, so it holds one
+        // request's parts.
+        static std::recursive_mutex part_mu;
+        static std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
@@ -12293,7 +12305,7 @@ int main(int argc, char** argv) {
                 if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                     std::vector<ConvCheckpoint> parts;
                     {
-                        std::lock_guard<std::mutex> lk(part_mu);
+                        std::lock_guard<std::recursive_mutex> lk(part_mu);
                         auto it = part_at.find(done);
                         if (it != part_at.end()) parts = std::move(it->second);
                         part_at.erase(part_at.begin(), part_at.upper_bound(done));
@@ -12335,11 +12347,11 @@ int main(int argc, char** argv) {
                         if (!checkpoint_failure_is_survivable()) { e = "saving a checkpoint part failed"; return false; }
                         std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: stage %zu's state could not be copied "
                                              "out (see above); the request goes on without it\n", (long long) done, i);
-                        std::lock_guard<std::mutex> lk(part_mu);
+                        std::lock_guard<std::recursive_mutex> lk(part_mu);
                         part_at[done].resize(stages.size() + 1);   // (marks the set as seen; its empty parts make it incomplete)
                         return true;
                     }
-                    std::lock_guard<std::mutex> lk(part_mu);
+                    std::lock_guard<std::recursive_mutex> lk(part_mu);
                     auto& v = part_at[done];
                     v.resize(stages.size() + 1);
                     v[i] = std::move(part);
@@ -16359,7 +16371,7 @@ int main(int argc, char** argv) {
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
             {
-                std::lock_guard<std::mutex> lk(part_mu);
+                std::lock_guard<std::recursive_mutex> lk(part_mu);
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
