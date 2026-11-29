@@ -131,11 +131,18 @@ public:
     /// 4 KiB page-in at ~240 MB/s instead of RAM speed.  Touching the pages WHILE the request is
     /// still waiting for a slot overlaps that page-in with the wait, so the restore itself is a
     /// RAM-speed copy.  The read is one byte per page: the kernel faults the whole page in.
-    void prefetch_pages() const {
+    void prefetch_pages() const { prefetch_pages(SIZE_MAX); }
+    /// Touch one byte per page, up to `max_bytes` of the buffer.  The bound matters: the
+    /// prefetch runs in the engine's CONTROL path, and a swap-backed snapshot of a 232k-token
+    /// conversation is ~4 GB - touching all of it there stalls every other request for minutes.
+    void prefetch_pages(size_t max_bytes) const {
         static volatile uint8_t sink = 0;
-        visit(0, size(), [](const uint8_t* p, size_t n, size_t) {
-            for (size_t i = 0; i < n; i += 4096) sink = static_cast<uint8_t>(sink + p[i]);
-            return true;
+        size_t left = max_bytes;
+        visit(0, size(), [&](const uint8_t* p, size_t n, size_t) {
+            const size_t take = n < left ? n : left;
+            for (size_t i = 0; i < take; i += 4096) sink = static_cast<uint8_t>(sink + p[i]);
+            left -= take;
+            return left > 0;   // stop when the budget is spent
         });
     }
     bool read(void* target, size_t offset, size_t count) const {
@@ -207,12 +214,18 @@ public:
     const uint8_t* data() const { return p_; }
     bool empty() const { return size_ == 0; }
     // Reserve the room for `n` bytes; the pages are untouched (the caller fills them).
-    void reserve(size_t n) {
-        if (n <= cap_) return;
-        release();
-        cap_ = n;
-        allocate(n);
-    }
+      void reserve(size_t n) {
+          if (n <= cap_) return;
+          // The content SURVIVES the growth: the old mapping is kept alive until the new one
+          // holds a copy of it.  (release() alone dropped it - a parked snapshot's K/V would come
+          // back uninitialised, which is a wrong answer or a #879 NaN.)
+          Segment old;
+          old.p_ = p_; old.base_ = base_; old.map_len_ = map_len_; old.cap_ = cap_; old.size_ = size_;
+          p_ = nullptr; base_ = 0; map_len_ = 0; size_ = 0; cap_ = n;
+          allocate(n);
+          if (p_ && old.p_ && old.size_) std::memcpy(p_, old.p_, old.size_);
+          old.release();
+      }
     void resize(size_t n, uint8_t value = 0) {
         if (n > cap_) reserve(n);
         if (n > size_ && p_) std::memset(p_ + size_, value, n - size_);
@@ -234,28 +247,36 @@ private:
     }
     // The mapping is larger than the segment (it is 2 MiB-aligned), so the base and the whole
     // length are kept: releasing it must hand back exactly what mmap took.
-    void allocate(size_t n) {
-        p_ = nullptr; base_ = 0; map_len_ = 0;
-        if (!n) return;
-#if defined(__linux__)
-        const size_t align = 2ull * 1024 * 1024;
-        void* raw = mmap(nullptr, n + align, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (raw == MAP_FAILED) return;
-        uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-        uintptr_t aligned = (base + align - 1) & ~(align - 1);
-        if (aligned > base) munmap(raw, aligned - base);
-        size_t tail = (base + n + align) - (aligned + n);
-        if (tail) munmap(reinterpret_cast<void*>(aligned + n), tail);
-        (void) madvise(reinterpret_cast<void*>(aligned), n, MADV_HUGEPAGE);
-        base_ = reinterpret_cast<uintptr_t>(raw); map_len_ = n + align;
-        p_ = reinterpret_cast<uint8_t*>(aligned);
-#else
-        void* raw = std::malloc(n);
-        base_ = reinterpret_cast<uintptr_t>(raw); map_len_ = n;
-        p_ = static_cast<uint8_t*>(raw);
-#endif
-    }
+      void allocate(size_t n) {
+          p_ = nullptr; base_ = 0; map_len_ = 0;
+          if (!n) return;
+          // A failed mapping must leave the segment claiming NOTHING: size_ > 0 with p_ == nullptr
+          // hands a null pointer to every reader (a near-null fault).
+          cap_ = 0; size_ = 0;
+  #if defined(__linux__)
+          const size_t align = 2ull * 1024 * 1024;
+          const size_t page = 4096;
+          // The usable length is rounded UP to a page, so the tail that is unmapped below is
+          // page-aligned: munmap() of an unaligned range returns EINVAL and unmaps NOTHING (the
+          // tail trim was a silent no-op until this).
+          const size_t usable = (n + page - 1) & ~(page - 1);
+          void* raw = mmap(nullptr, usable + align, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          if (raw == MAP_FAILED) return;
+          uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+          uintptr_t aligned = (base + align - 1) & ~(align - 1);
+          if (aligned > base) munmap(raw, aligned - base);
+          if (usable > n) munmap(reinterpret_cast<void*>(aligned + n), usable - n);
+          (void) madvise(reinterpret_cast<void*>(aligned), usable, MADV_HUGEPAGE);
+          base_ = reinterpret_cast<uintptr_t>(raw); map_len_ = usable + align;
+          p_ = reinterpret_cast<uint8_t*>(aligned);
+  #else
+          void* raw = std::malloc(n);
+          if (!raw) return;
+          base_ = reinterpret_cast<uintptr_t>(raw); map_len_ = n;
+          p_ = static_cast<uint8_t*>(raw);
+  #endif
+      }
     uint8_t* p_ = nullptr;
     uintptr_t base_ = 0;
     size_t map_len_ = 0, cap_ = 0, size_ = 0;

@@ -3189,6 +3189,33 @@ static void exit_if_gpu_fatal(const std::string& err) {
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
+// A fatal signal prints a backtrace before the process dies.  A crash here is a SIGSEGV in
+// libc (a read of an unmapped page) with no other trace: the engine's log is block-buffered,
+// so its last lines can be lost and the crash cannot be localised from them.  The handler
+// changes nothing about the crash - it only names it (measured 2026-11-29 02:07 and 02:25:
+// two SIGSEGVs, both in libc, both on the copy of a 232k-token conversation into a slot).
+static void strata_fault_handler(int sig, siginfo_t* info, void*) {
+    void* frames[64];
+    const int n = ::backtrace(frames, 64);
+    char note[192];
+    const int len = std::snprintf(note, sizeof note, "\nstrata: fatal signal %d at %p\n", sig,
+                                  info ? info->si_addr : nullptr);
+    if (len > 0) (void)!::write(STDERR_FILENO, note, (size_t)len);
+    ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    ::_exit(139);
+}
+
+static void strata_install_fault_backtrace() {
+    struct sigaction action;
+    std::memset(&action, 0, sizeof action);
+    action.sa_sigaction = strata_fault_handler;
+    action.sa_flags = SA_SIGINFO;
+    ::sigaction(SIGSEGV, &action, nullptr);
+    ::sigaction(SIGBUS, &action, nullptr);
+    ::sigaction(SIGILL, &action, nullptr);
+    ::sigaction(SIGFPE, &action, nullptr);
+}
+
 int main(int argc, char** argv) {
 #endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
@@ -3205,6 +3232,12 @@ int main(int argc, char** argv) {
     mallopt(M_MMAP_THRESHOLD, 8 * 1024 * 1024);
     mallopt(M_TRIM_THRESHOLD, 64 * 1024 * 1024);
 #endif
+    // A fatal signal prints a backtrace before the process dies.  A crash here is a SIGSEGV in
+    // libc (a read of an unmapped page) with no other trace: the engine's log is block-buffered,
+    // so the last lines can be lost and the crash cannot be localised from them.  The handler
+    // changes nothing about the crash - it only names it (measured 2026-11-29 02:07 and 02:25:
+    // two SIGSEGVs, both in libc, both on the copy of a 232k-token conversation into a slot).
+    strata_install_fault_backtrace();   // a fatal signal prints a backtrace before the process dies
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
@@ -13789,11 +13822,16 @@ int main(int argc, char** argv) {
                     strata::core::ConversationKv img;
                     if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
                         return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                         return false;
+                    // The copy into the device is ASYNCHRONOUS: the driver stages the host pages
+                    // through its own pinned buffer and reads them on its own time.  img dies at
+                    // the end of this iteration - its segments are munmap'd - so the copy has to be
+                    // COMPLETE before that, or the driver reads an unmapped page: a SIGSEGV
+                    // inside libc, measured 2026-11-29 02:07 and 02:25 on the copy of a
+                    // 232k-token conversation into a slot.
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                 }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
             }
             if (batch_df2) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
@@ -13851,11 +13889,12 @@ int main(int argc, char** argv) {
                     strata::core::ConversationKv img;
                     if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
                         return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
                         return false;
+                    // as in copy_to_slot: the staged copy must be complete before img's segments
+                    // are unmapped (the driver's staged read of an unmapped page is a SIGSEGV).
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                 }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)

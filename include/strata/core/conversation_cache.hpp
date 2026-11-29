@@ -381,25 +381,49 @@ public:
         }
         if (best_i == SIZE_MAX || best_n <= 0) return 0;
         const SavedConversation& e = entries_[best_i];
-        for (const ConversationKv& k : e.kv) {
-            k.k.prefetch_pages();
-            k.v.prefetch_pages();
-            k.k_scale.prefetch_pages();
-            k.v_scale.prefetch_pages();
-            k.pooled.prefetch_pages();
-        }
-        for (const ConversationCheckpoint& c : e.checkpoints) prefetch_checkpoint(c);
-        prefetch_checkpoint(e.live);
-        for (const SavedConversation& s : e.stage_images) {
-            for (const ConversationKv& k : s.kv) {
-                k.k.prefetch_pages();
-                k.v.prefetch_pages();
-                k.k_scale.prefetch_pages();
-                k.v_scale.prefetch_pages();
-                k.pooled.prefetch_pages();
+        // The page-in is BOUNDED: the prefetch runs in the engine's CONTROL path, and a
+        // swap-backed snapshot of a 232k-token conversation is ~4 GB - touching all of it there
+        // would stall every other request for minutes.  A prefetch is an optimisation, so a
+        // partial one is still worth having.
+        constexpr size_t kPrefetchBytes = 256ull * 1024 * 1024;
+        size_t left = kPrefetchBytes;
+        auto touch_buffer = [&](const strata::core::ConversationBuffer& buf) {
+            if (!left) return;
+            const size_t take = buf.size() < left ? buf.size() : left;
+            buf.prefetch_pages(take);
+            left -= take;
+        };
+        auto touch_kv = [&](const strata::core::ConversationKv& k) {
+            touch_buffer(k.k); touch_buffer(k.v); touch_buffer(k.k_scale);
+            touch_buffer(k.v_scale); touch_buffer(k.pooled);
+        };
+        auto touch_vector = [&](const std::vector<uint8_t>& v) {
+            if (!left) return;
+            const size_t take = v.size() < left ? v.size() : left;
+            for (size_t i = 0; i < take; i += 4096) {
+                static volatile uint8_t sink = 0;
+                sink = static_cast<uint8_t>(sink + v[i]);
             }
+            left -= take;
+        };
+        auto touch_checkpoint = [&](const ConversationCheckpoint& c) {
+            touch_vector(c.gdn); touch_vector(c.ple); touch_vector(c.tails);
+            touch_vector(c.dead); touch_vector(c.block_pos);
+        };
+        for (const ConversationCheckpoint& c : e.checkpoints) touch_checkpoint(c);
+        touch_checkpoint(e.live);
+        for (const ConversationKv& k : e.kv) { touch_kv(k); if (!left) break; }
+        for (const SavedConversation& part : e.stage_images) {
+            for (const ConversationKv& k : part.kv) {
+                touch_kv(k);
+                if (!left) break;
+            }
+            if (!left) break;
         }
-        return best_n;
+        // The number the caller reports is the entry's OWN token count: the old return value was
+        // the number of tokens COMPARED (the hint's), so the log said "prefetched 4096 tokens"
+        // when the whole K/V had been paged in.
+        return (int64_t)e.live.ids.size();
     }
 
     
