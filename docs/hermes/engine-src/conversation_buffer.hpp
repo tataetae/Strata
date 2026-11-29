@@ -222,15 +222,23 @@ public:
           Segment old;
           old.p_ = p_; old.base_ = base_; old.map_len_ = map_len_; old.cap_ = cap_; old.size_ = size_;
           p_ = nullptr; base_ = 0; map_len_ = 0; size_ = 0; cap_ = n;
-          allocate(n);
+          if (!allocate(n)) {   // the mapping did not come: keep what we had
+              p_ = old.p_; base_ = old.base_; map_len_ = old.map_len_; cap_ = old.cap_; size_ = old.size_;
+              return;
+          }
           if (p_ && old.p_ && old.size_) std::memcpy(p_, old.p_, old.size_);
           old.release();
       }
-    void resize(size_t n, uint8_t value = 0) {
-        if (n > cap_) reserve(n);
-        if (n > size_ && p_) std::memset(p_ + size_, value, n - size_);
-        size_ = n;
-    }
+      void resize(size_t n, uint8_t value = 0) {
+          if (n > cap_) reserve(n);
+          // The fill never goes past the mapping: a growth whose mapping did not come leaves
+          // cap_ at the old value, and a fill beyond it is a WRITE into an unmapped page
+          // (the SIGSEGV of 2026-11-29 03:09, inside resize_impl's memset).
+          const size_t fill = n > size_ ? n - size_ : 0;
+          const size_t room = cap_ > size_ ? cap_ - size_ : 0;
+          if (fill && p_ && room) std::memset(p_ + size_, value, fill < room ? fill : room);
+          size_ = n > cap_ ? cap_ : n;
+      }
     void clear() { size_ = 0; }
 private:
     void release() {
@@ -240,29 +248,30 @@ private:
         }
         p_ = nullptr; cap_ = 0; size_ = 0;
     }
-    void copy_from(const Segment& o) {
-        cap_ = o.cap_; size_ = o.size_;
-        allocate(o.cap_);
-        if (p_ && o.p_) std::memcpy(p_, o.p_, o.size_);
-    }
+      void copy_from(const Segment& o) {
+          cap_ = o.cap_; size_ = o.size_;
+          if (!allocate(o.cap_)) {   // the mapping did not come: claim nothing
+              cap_ = 0; size_ = 0;
+              return;
+          }
+          if (p_ && o.p_) std::memcpy(p_, o.p_, o.size_);
+      }
     // The mapping is larger than the segment (it is 2 MiB-aligned), so the base and the whole
     // length are kept: releasing it must hand back exactly what mmap took.
-      void allocate(size_t n) {
+      // Returns false when the mapping did not come: the segment then claims NOTHING (a size
+      // with no memory behind it hands every reader a null or a short pointer).
+      bool allocate(size_t n) {
           p_ = nullptr; base_ = 0; map_len_ = 0;
-          if (!n) return;
-          // A failed mapping must leave the segment claiming NOTHING: size_ > 0 with p_ == nullptr
-          // hands a null pointer to every reader (a near-null fault).
-          cap_ = 0; size_ = 0;
+          if (!n) return true;
   #if defined(__linux__)
           const size_t align = 2ull * 1024 * 1024;
           const size_t page = 4096;
           // The usable length is rounded UP to a page, so the tail that is unmapped below is
-          // page-aligned: munmap() of an unaligned range returns EINVAL and unmaps NOTHING (the
-          // tail trim was a silent no-op until this).
+          // page-aligned: munmap() of an unaligned range returns EINVAL and unmaps NOTHING.
           const size_t usable = (n + page - 1) & ~(page - 1);
           void* raw = mmap(nullptr, usable + align, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-          if (raw == MAP_FAILED) return;
+          if (raw == MAP_FAILED) return false;
           uintptr_t base = reinterpret_cast<uintptr_t>(raw);
           uintptr_t aligned = (base + align - 1) & ~(align - 1);
           if (aligned > base) munmap(raw, aligned - base);
@@ -272,10 +281,11 @@ private:
           p_ = reinterpret_cast<uint8_t*>(aligned);
   #else
           void* raw = std::malloc(n);
-          if (!raw) return;
+          if (!raw) return false;
           base_ = reinterpret_cast<uintptr_t>(raw); map_len_ = n;
           p_ = static_cast<uint8_t*>(raw);
   #endif
+          return true;
       }
     uint8_t* p_ = nullptr;
     uintptr_t base_ = 0;
