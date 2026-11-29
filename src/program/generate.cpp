@@ -11537,7 +11537,7 @@ int main(int argc, char** argv) {
         // read by the READ thread (the BYIELD copies the chain into the slot it gives way to).  A push_back
         // can reallocate the vector, so the reader could walk a freed buffer - and a freed buffer of
         // >= 8 MiB is UNMAPPED, so the read is a SIGSEGV, not garbage.  One mutex for both sides.
-        std::mutex chain_mu;
+        std::recursive_mutex chain_mu;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
         strata::prefill::KvaFloorRegistry kva_floors;
@@ -11901,9 +11901,16 @@ int main(int argc, char** argv) {
                     }
                     checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                 }
-                const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
+                bool saved = false;
+                {
+                    // The chain is COPIED here (every checkpoint is ~118 MB) and the READ thread erases a
+                    // checkpoint when it is evicted - a freed checkpoint is UNMAPPED, so a copy of one that
+                    // was freed mid-copy is a SIGSEGV, not garbage.  The chain's lock covers the copy.
+                    std::lock_guard<std::recursive_mutex> lk(chain_mu);
+                saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
                         moved.empty() ? nullptr : &moved);
+                }
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
@@ -12014,6 +12021,9 @@ int main(int argc, char** argv) {
         };
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
+            // The chain is written here (a push AND an eviction, which frees a checkpoint's
+            // ~118 MB - unmapped) and it is COPIED by the park.  One lock for both.
+            std::lock_guard<std::recursive_mutex> lk(chain_mu);
             ckpt_why.clear();
             if (o.prompt_cache <= 0 || L < 1) return true;
             for (ConvCheckpoint& c : checks)
@@ -12140,7 +12150,7 @@ int main(int argc, char** argv) {
             } else if (L == tail_ckpt_len) {
                 tail_ckpt_len = -1;   // the flagged tail was dropped and a normal checkpoint takes its length
             }
-            { std::lock_guard<std::mutex> lk(chain_mu);
+            { std::lock_guard<std::recursive_mutex> lk(chain_mu);
             checks.push_back(std::move(c));
             const Clock::time_point te0 = Clock::now();
             const size_t before_evict = checks.size();
@@ -16955,7 +16965,7 @@ int main(int argc, char** argv) {
                         sl.partial_from0 = read_from == 0 || resumed_from0;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
-                        { std::lock_guard<std::mutex> lk(chain_mu);   // the main thread may push to the chain
+                        { std::lock_guard<std::recursive_mutex> lk(chain_mu);   // the main thread may push to the chain
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
