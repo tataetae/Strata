@@ -93,6 +93,84 @@ CAPTURE_DIR = "/home/clara/.hermes/state/prefix_captures"
 _PREFIX_LOCK = threading.Lock()
 
 
+SESSION_HEAD: dict = {}
+SESSION_HEAD_MAX = 8 * 1024 * 1024
+
+
+def engine_api_key() -> str:
+    """The engine's bearer key (the first of a comma-separated list), for the warm hint.
+
+    The engine's /v1/prefetch is behind the same key as the rest of its API, so the hint has to
+    carry it.
+    """
+    value = os.environ.get("STRATA_API_KEY") or ""
+    if not value:
+        try:
+            with open("/home/clara/.config/opencode/strata.key", "r") as handle:
+                value = handle.read().strip()
+        except OSError:
+            value = ""
+    for part in str(value).split(","):
+        part = part.strip()
+        if part:
+            return part
+    return ""
+
+
+def capture_session_head(raw: bytes, session_id: str) -> None:
+    """Keep this conversation's head: its system message, its tools and its FIRST user message.
+
+    The engine's conversation cache is keyed by the token prefix, and a parked conversation's
+    prefix is the rendered head + the transcript.  The head alone identifies it: the engine
+    matches the longest common prefix, so a hint carrying the head and the first message finds
+    the parked copy.
+
+    This is what makes a SESSION SWITCH fast: the user opens a chat, the head goes to the
+    engine, the engine pages the parked copy back in WHILE THE USER READS, and the next turn is
+    a RAM-speed copy (0.2-3 s) instead of a cold read (2-3 minutes measured).
+
+    Never raises.
+    """
+    if not session_id:
+        return
+    try:
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            return
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return
+        system = None
+        first_user = None
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            if m.get("role") == "system" and system is None:
+                system = m
+            elif m.get("role") == "user" and first_user is None:
+                first_user = m
+        if system is None or first_user is None:
+            return
+        head = dict(body)
+        # the first user message, shortened: the hint only needs the prefix to match on
+        content = first_user.get("content")
+        if isinstance(content, str):
+            first_user = {"role": "user", "content": content[:4000]}
+        elif isinstance(content, list):
+            first_user = {"role": "user", "content": content[:8]}
+        head["messages"] = [system, first_user]
+        head["max_tokens"] = 1
+        head["temperature"] = 0
+        head.pop("stream", None)
+        blob = json.dumps(head, sort_keys=True)
+        if len(blob) > SESSION_HEAD_MAX:
+            return
+        with _PREFIX_LOCK:
+            SESSION_HEAD[session_id] = blob
+    except Exception:
+        return
+
+
 def capture_prefix(raw: bytes, profile: str) -> None:
     """Keep a REPLAYABLE copy of this profile's request head; never raises.
 
@@ -319,9 +397,60 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return None, 0, ""
 
+    def _json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _warm(self, raw: bytes) -> None:
+        """POST /warm - warm a conversation in the engine, without running it.
+
+        The engine's conversation cache holds the parked copies; a copy that was paged out to the
+        NVMe swap costs 10-40 s to read back, and one that was never parked costs a 2-3 minute
+        cold read.  When the user OPENS a conversation, its head goes to the engine here, and the
+        engine pages the parked copy back in while the user reads.  The next turn is then a
+        RAM-speed copy.
+
+        Best effort: it never fails the caller.
+        """
+        session_id = ""
+        try:
+            body = json.loads(raw) if raw else {}
+            if isinstance(body, dict):
+                session_id = str(body.get("session_id") or "")
+        except Exception:
+            body = {}
+        with _PREFIX_LOCK:
+            head = SESSION_HEAD.get(session_id)
+        if not head:
+            self._json(200, {"ok": False, "reason": "no head captured for this conversation yet"})
+            return
+        try:
+            headers = {"Content-Type": "application/json", "User-Agent": "HermesClampProxy/1.0"}
+            key = engine_api_key()
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            request = urllib.request.Request(UPSTREAM + "/v1/prefetch", data=head.encode(),
+                                            headers=headers, method="POST")
+            with urllib.request.urlopen(request, timeout=20) as response:
+                answer = json.loads(response.read(65536) or b"{}")
+        except Exception as exc:
+            self._json(200, {"ok": False, "reason": str(exc)[:160]})
+            return
+        self._json(200, {"ok": bool(answer.get("ok")), "tokens": answer.get("tokens"),
+                         "session_id": session_id})
+
     def _relay(self) -> None:
         if self.command == "GET" and self.path.rstrip("/") in ("/queue", "/__queue"):
             self._queue_view()
+            return
+        if self.command == "POST" and self.path.rstrip("/") in ("/warm", "/__warm"):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            self._warm(raw)
             return
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
@@ -337,6 +466,8 @@ class Handler(BaseHTTPRequestHandler):
             if REGISTRY is not None:
                 session, prompt_tokens, model = self._identify(raw)
                 capture_prefix(raw, (session or {}).get("profile") or "")
+                if session and session.get("session_id"):
+                    capture_session_head(raw, str(session.get("session_id")))
                 reg_key = REGISTRY.begin(session, prompt_tokens, model)
         headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP}
         req = urllib.request.Request(UPSTREAM + self.path, data=raw or None,

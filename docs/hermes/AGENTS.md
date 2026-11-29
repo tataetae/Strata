@@ -4623,6 +4623,33 @@ new fatal signal. **With the pool's race fixed and the prefetch's warming made s
   could admit **another** request into that slot and the two would write the same chain. The
   claim is set before the slot is touched and released with the `partial` flag.
 
+### Two more sites, and the give-way is off (the prefetch stays on)
+
+With the give-way **off** (`STRATA_BATCH_YIELD_CHUNKS=0` in the profile's `env` — a no-root lever:
+the serve layer applies the profile's env to the engine), two more crashes came out, both in the
+**checkpoint chain**:
+
+| the crash | the site | the defect |
+|---|---|---|
+| 08:44 | `copy_to_slot` → `ConversationCheckpoint::operator=` (a memcpy) | the admission takes a **pointer into a slot's chain** (`best = &checks[i]`) and copies the checkpoint later; the read thread's give-way could **push into that same chain** in between → the pointer dangled |
+| 08:59 | `copy_checkpoints_beating` (the park's chain copy) | the **read thread** erases a checkpoint when it is evicted (the eviction frees its ~118 MB — **unmapped**) while the **main thread's park** copies the chain → the copy read a freed buffer |
+
+**The fixes (`080f1d7`, `cded68a`):**
+- `chain_mu` is now a **`std::recursive_mutex`** and it covers the chain's **writes** (the
+  checkpoint save's push *and* its eviction, the give-way's copy) **and the chain's reads**
+  (the park's copy, the admission's pointer).
+- **The give-way is off**: `STRATA_BATCH_YIELD_CHUNKS=0` in the profile's `env` block. It was the
+  trigger of every crash — it is the only path where the **read thread** writes into a batch slot
+  while the **main thread** reads or writes the same slot. Its measured benefit was **2 give-ways
+  per session, 48 s in total**; its cost was a crash that empties the RAM-only conversation
+  cache and sends every chat cold again.
+- **The prefetch stays ON** (the owner's instruction) — it is now safe: it touches only mapped
+  pages, with a plain read.
+
+**The tool that found all of this:** the fault handler prints **what the engine was doing** and
+**which mapping the fault address was in**, next to the backtrace. Every crash above was named
+by that line, not by a guess.
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door

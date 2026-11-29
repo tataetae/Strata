@@ -36,7 +36,7 @@
     "--conversation-cache-min-free-mib",
     "0",
     "--conversation-cache-mib",
-    "65536",
+    "262144",
     "--conversation-cache-slots",
     "128",
     "--conversation-cache-park-gain",
@@ -112,5 +112,8 @@
     "repetition_penalty": 1.0
   },
   "slot_save_path": "/srv/inference/sessions",
-  "pack": "/srv/inference/models/qwen3.8-flash-next/packs/iq4_xs"
+  "pack": "/srv/inference/models/qwen3.8-flash-next/packs/iq4_xs",
+  "env": {
+    "STRATA_BATCH_YIELD_CHUNKS": "0"
+  }
 }

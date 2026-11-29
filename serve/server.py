@@ -7373,6 +7373,8 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path == "/v1/prefetch":
+                    self._prefetch(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
@@ -7934,6 +7936,41 @@ def make_handler(svc: Service):
                                           "reasoning.encrypted_content" in include, validator is not None)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req
+
+        def _prefetch(self, req):
+            """Tell the engine which parked conversation to warm, WITHOUT running the model.
+
+            The engine's conversation cache lives in RAM; when the engine's cgroup is over its high the
+            kernel writes the cold snapshots to the NVMe swap, and a restore then pays a scattered
+            page-in (measured 10-40 s for a 200k-token conversation).  Warming the conversation when the
+            user OPENS it moves that page-in into the time the user spends reading it, so the next turn
+            is a RAM-speed copy (measured 0.2-3 s, against 2-3 MINUTES for a cold read).
+
+            The request carries the conversation's HEAD (its system message, its tools and its first
+            user message) exactly as the agent sends it, so the rendered prefix is the conversation's
+            real prefix - which is how the engine matches a parked copy.
+
+            Best effort: a failure here must never fail anything.
+            """
+            try:
+                svc.load()
+                messages = req.get("messages")
+                if not isinstance(messages, list) or not messages:
+                    self._json(400, {"error": {"message": "messages are required"}})
+                    return
+                tools = req.get("tools") if isinstance(req.get("tools"), list) else None
+                kw = {}
+                effort = req.get("reasoning_effort")
+                if effort:
+                    kw["reasoning_effort"] = effort
+                if req.get("enable_thinking") is False:
+                    kw["enable_thinking"] = False
+                ids = svc.encode_prompt(messages, tools, kw, store=False)
+                svc.engine._send_prefetch(ids)   # the engine owns the control channel (the PRE line)
+                self._json(200, {"ok": True, "tokens": len(ids)})
+            except Exception as exc:                      # noqa: BLE001 - a warm hint is best effort
+                self._json(200, {"ok": False, "error": str(exc)[:200]})
+
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
