@@ -19259,6 +19259,11 @@ int main(int argc, char** argv) {
                     }
                     sl.cvec = cvec_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    {
+                        // The chain is READ here and its checkpoint COPIED (`c = *best`): a copy of a checkpoint
+                        // the read thread freed meanwhile is a SIGSEGV (a freed checkpoint's ~118 MB is unmapped).
+                        // The chain's lock covers the pointer, the copy and the use of the values.
+                        std::lock_guard<std::recursive_mutex> lk(chain_mu);
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
@@ -19313,6 +19318,7 @@ int main(int argc, char** argv) {
                                      req_times.save_ms, req_times.evict_ms,
                                      prompt_ms - req_times.read_ms - req_times.windows_ms - ck, decode_ms, span(tc0, tc1),
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
+                    }
                     }
                 }
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
