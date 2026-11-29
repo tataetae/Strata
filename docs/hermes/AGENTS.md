@@ -4749,6 +4749,30 @@ parts).
 thread's callback captures.* The first time it was the declaration order (`part_mu` before
 `ckpt_threads`), the second time it was the lifetime itself (the lock must outlive the request).
 
+### The result (2026-11-29 11:10 UTC): the switching is warm, the engine is stable
+
+**The same conversations, before and after:**
+
+```
+before:  prompt  90183 tokens =      0 reused + 90183 read in 177100 ms   <- COLD: 3 minutes
+after:   prompt  50066 tokens =  50061 reused +      5 read in     338 ms   <- WARM: 0.3 seconds
+```
+
+**The engine's cache: 56 requests, 55 reused (98 %), 4 parked conversations, 0 evictions.**
+
+**The engine: 14 min 30 s up, 0 new crashes, and the crash path — the exact pair that used to
+crash it — ran clean over 22 rounds / 132 requests** (`/tmp/opencode/crashloop.sh`: a 60 000-token
+read that parks, while three requests with the same prefix queue and make the engine prefetch the
+parked conversation).
+
+**The health sheets: the engine 22 pass / 0 warn / 0 fail, Hermes 21 pass / 0 warn / 0 fail.**
+
+**What the eleven crash sites had in common:** every one of them was **the engine's own threads
+touching memory that another thread had already freed or moved**. The fixes are in the order the
+diagnostics found them, and the diagnostics themselves (the fault handler's operation + mapping
+dump) are what made them findable — every crash above was named by the engine's own log line,
+not by a guess.
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door
