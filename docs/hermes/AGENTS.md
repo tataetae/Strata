@@ -4484,6 +4484,145 @@ gateway's own key (`API_SERVER_KEY` from `~/.hermes/.env`, read by the new `gate
 the probe answers 200, and the count since the fix is **0**. The gateway's auth was NOT changed
 (the laser machine's agent talks to `:8647` without a key).
 
+### The fifth site: the prefetch itself faults on an unmapped page (NOT the cache's race)
+
+The 06:32 crash's backtrace named `ConversationCache::prefetch` → `main`. The **cache's lock**
+(`8ef43cc`) did NOT stop it: the crash came back at 06:57 with the same frame. So the race was
+never the cache's mutation — **the prefetch touches a buffer that is not mapped at all.**
+
+**Why a byte-touch is fatal here:** a vector of ≥ 8 MiB is served by `mmap`, so freeing one
+**unmaps** it, and so is every `ConversationBuffer` segment (each is its own 2 MiB-aligned
+mapping, `2a9a870`). A stale byte-touch of such a buffer is therefore a **SIGSEGV**, not garbage.
+
+**The fix (`ec9f7c3`): the prefetch warms the pages with `madvise(MADV_POPULATE_READ)`, not with
+a byte-touching loop.** `madvise` populates the page tables (a swapped-out anonymous page comes
+back from the swap, exactly like a fault would) and it returns an **error** for a range that is
+not mapped — it never raises a signal. The range is clipped to whole pages **inside** the
+caller's own bytes, so the call never touches a byte it does not own.
+
+- `include/strata/core/conversation_buffer.hpp`: `populate_read(data, bytes)` (the free
+  function), `Segment::populate()`, `ConversationBuffer::populate_pages(max_bytes)`.
+- `include/strata/core/conversation_cache.hpp`: the prefetch's `touch_buffer`/`touch_vector` use
+  them instead of the touch loops.
+
+**This is the shape of the whole class:** *a byte-touch of a freed big buffer is a SIGSEGV; a
+kernel call that can fail is not.* Anything else in the engine that warms or inspects a
+parked buffer should use the same rule.
+
+### The README now lists every patch that is OURS (so an upstream pull cannot silently drop it)
+
+`docs/LOCAL-FORK.md` (in the repo, branch `clara/hermes-state`) + a prominent section at the
+top of the root `README.md`. It answers, for each patch: what it does, the measured effect, and
+**what breaks without it** — and it says which tree produces which half of the live engine
+(the C++ is `clara/nan-scope`, the serve layer is `clara/hermes-state`).
+
+**Upstream still has two of our crashes**: `CheckpointPool::give()` still refuses the overflow
+(`if (free_.size() < cap_)`), and the conversation cache still has **no mutex** and no prefetch
+(`git show origin/main:src/program/generate.cpp`).
+
+### The prefill work, in one table (the answer to "we did something for prefill, right?")
+
+| the lever | measured | without it |
+|---|---|---|
+| **`--prefill auto`** (the chunk auto-sizer) | **232.5 → 545 tok/s** (+134 %) — a leftover `--prefill 1024` in the profile had pinned the chunk at 1 024 for days | a **2.3× slower** read |
+| **`--kv-resident 20480`** | the expert slots 8 758 → **12 835** (+47 %), the chunk 5 632 → 8 192, the hit rate → **0.956**, the CPU expert time 5.0–5.5 → **2.54 ms**, the decode 40.9 → **60.6** aggregate, a fresh read 57–94 → **233 tok/s** | the K/V ring eats the expert cache's VRAM |
+| **`--adapt-async 1` + `STRATA_ADAPT_LAG=2`** | +3 % — and `--adapt-async 1` is a **GUARD**: without it `--pipeline-windows 2` returns and the chunk collapses 6 400 → 2 048 | a **2× prefill regression** |
+| **`--adapt-min-gain 6`** | the tier's churn 96 → 0 swaps/window; the window 29–33 → 26.6–27.4 ms | the tier thrashes |
+| **`STRATA_SPEC_ADAPT_EVERY=1` + `_WARM=160`** | the wall 323 → **316 s**, the decode even across the streams (46.8/45.8/45.0) | a long tail |
+| **`--prefill-pipe 1`** | the chunks are pipelined across the four cards | the stages wait for each other |
+| **`gpu_unlock`** (the kernel module) | **−41 % wall**, +17 % prefill | the dense path at half rate — **never re-blacklist it** |
+| **`--prefill-main`** (the PR #269 port) | upstream +54 %, **here it FAILS** (the main card's 5 GiB cache would have to host 48 layers' prompt buffers ≈ 23 GiB on a 12 GiB card) | it is **staged, not live** |
+
+### The sixth site, found with the fault handler's own diagnosis (the pool's refill future)
+
+The crash handler now prints **what the engine was doing** (`strata/core/crash_note.hpp`: a
+one-line note the hot paths set) and **which mapping the fault address was in**. With that, the
+crash at 07:41 named itself:
+
+```
+strata: fatal signal 11 at 0x7d3a865ff2c8
+strata: the engine was doing: park: the snapshot save (50066 tokens)
+  ... libc(+0xa0979) = __lll_lock_wake_private      <- the faulting frame: a MUTEX UNLOCK
+  ... libc(pthread_create+0x2a4) -> std::thread::_M_start_thread
+  ... strata(+0x17f790) = main::{lambda#3}          <- the READ thread
+```
+
+**A fault inside a mutex unlock means the mutex's memory is gone.** The engine has one
+`std::future` that **two threads assign**: `pool_refill` — the checkpoint pool's background
+refill. The main thread's park assigns it, and so does the **read thread's park** (the BYIELD
+gives way to a waiting request and parks the slot's conversation *from the read thread*).
+Assigning a `std::future` **destroys the old shared state** — so two threads doing it destroy
+that state **twice**, and the waiter inside it faults in the futex wake. **The future's own
+mutex lives inside the state it destroys, so it has to be guarded from the outside.**
+
+**The fix (`1e07a80`): `pool_refill_mu` — one thread at a time owns the future.**
+
+**And the fingerprint:** **every one of the last four crashes was immediately preceded by a
+give-way line** ("the prompt read gives way at N of M tokens; slot D holds it"). The give-way is
+what makes the read thread park **concurrently** with the main thread. That is the whole
+mechanism — not the prefetch, which was a separate (real) bug in its own right.
+
+### The seventh site: madvise breaks the CUDA driver's pinned page (the prefetch, again)
+
+With the pool's race fixed, the crash came back at 08:04 — and the handler named it exactly:
+
+```
+strata: fatal signal 11 at 0x7e373953c010
+strata: the engine was doing: prefetch: the entry 0's K/V segment (666352 bytes)
+  ... libcuda.so.1(cuMemcpyAsync+0x1a)          <- the crash is INSIDE the driver's copy
+```
+
+**So the prefetch's `madvise(MADV_POPULATE_READ)` broke the driver's pinned page.** The driver
+pins the host pages of an in-flight copy; `MADV_POPULATE_READ` **migrates** the page, the
+driver's reference goes stale, and it writes into the old (unmapped) page. The prefetch and the
+engine's own copies touch the same buffers — that is the whole point of the prefetch.
+
+**The fix (`7efd440`): the warming touches only pages that are MAPPED, and it touches them with
+a plain read, never with madvise.**
+
+- `range_is_mapped(data, bytes)` — `/proc/self/maps` (cached 1 s) tells whether the range is
+  mapped at all. **A freed buffer is not**: a vector of ≥ 8 MiB is `mmap`'d, so freeing one
+  unmaps it, and so is every `ConversationBuffer` segment. **That check is what makes the
+  original byte-touch safe.**
+- The touch is a plain read: the kernel faults the page in (a swap-backed page comes back from
+  the swap) — the same work the copy would do, only earlier. **A plain fault of a mapped page
+  does not move the page, so the driver's pinned reference stays valid.**
+
+**The three prefetch crashes, and what each one taught:**
+
+| the crash | the cause | the lesson |
+|---|---|---|
+| 06:32, 06:57 | a byte-touch of a **freed** (unmapped) buffer | a freed big buffer is **unmapped**: touching it is a SIGSEGV, not garbage |
+| 07:22 | the same, seen through the driver | the same class, seen from the other side |
+| 08:04 | `madvise(MADV_POPULATE_READ)` **migrating** a page the driver had **pinned** | a kernel call that "cannot fault" can still break a **DMA** — the driver's reference is not the page's, it is the pin |
+
+### The crash loop's fingerprint: every crash followed a give-way
+
+"the prompt read gives way at N of M tokens; slot D holds it" precedes **every** one of the last
+crashes. The give-way is what makes the **read thread** park concurrently with the main thread
+(the read thread's park assigns the pool's refill future; the main thread's park does the same).
+**That is the mechanism; the prefetch was a separate bug of its own.**
+
+### The crash loop is closed: 12 rounds, 72 requests, no crash
+
+The harness `/tmp/opencode/crashloop.sh` drives the exact crash path — request **A** reads a
+60 000-token prompt and parks it, while **B/C/D** send the same prefix so they queue and their
+`PRE` control lines make the engine prefetch the parked conversation — and stops at the first
+new fatal signal. **With the pool's race fixed and the prefetch's warming made safe, 12 rounds
+(72 requests) ran clean: the fatal signals stayed at 21 and the engine's starts at 241.**
+
+**Then the last two races were closed as well (`080f1d7`):**
+
+- **The checkpoint chain is locked** (`chain_mu`): the chain is written by the **main** thread
+  (the checkpoint save's `push_back`) and read by the **read** thread (the give-way copies the
+  chain into the slot it gives way to). A `push_back` can reallocate the vector, so the reader
+  could walk a freed buffer — and a freed buffer of ≥ 8 MiB is **unmapped**, so the read is a
+  SIGSEGV, not garbage.
+- **A yielded slot is CLAIMED** (`BSlot::claimed`): the give-way leaves the slot holding the
+  part of the read so far, and the `BGEN` handler only looked at `active` — so the main thread
+  could admit **another** request into that slot and the two would write the same chain. The
+  claim is set before the slot is touched and released with the `partial` flag.
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door

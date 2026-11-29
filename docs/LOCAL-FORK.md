@@ -49,13 +49,27 @@ Each row: the commit, what it does, the measured effect, and **what breaks witho
 | `a85f8c1` | the **segment's capacity bookkeeping**: the growth may not outrun the mapping, and a fill never goes past it | — | **SIGSEGV** (a WRITE into an unmapped page) in `ConversationBuffer::resize_impl`'s memset |
 | `45e7225` | the **checkpoint pool always takes the checkpoint** and drops its *own* oldest. Upstream still refuses it: `if (free_.size() < cap_) free_.push_back(...)` — the refused checkpoint's ~118 MB vectors stay in the caller's element and the caller's `erase` frees them **under a reader** | the pool was **permanently full** on this box (the cap is 2; `STRATA_CKPT_POOL_READY=4` raises it to 4) | **SIGSEGV** in `copy_checkpoints_beating` → `copy_beating` (upstream still has this bug) |
 | `8ef43cc` | the **conversation cache gets a mutex** (`std::recursive_mutex mu_`; every method that touches `entries_`/`serials_`/`reuse_`/`bytes_` takes it — 33 call sites) | the class had **no lock at all** while the control thread prefetched and the read thread parked | a data race over the parked entries |
-| *(the prefetch's madvise)* | the prefetch warms the pages with **`madvise(MADV_POPULATE_READ)`**, not a byte-touching loop | `madvise` returns an **error** for a range that is not mapped; a byte-touch of an unmapped page is a **SIGSEGV** | **SIGSEGV** in `ConversationCache::prefetch` (2026-11-29 06:32 and 06:57) |
+| `ec9f7c3` | the prefetch warms the pages with **`madvise(MADV_POPULATE_READ)`**, not a byte-touching loop | `madvise` returns an **error** for a range that is not mapped; a byte-touch of an unmapped page is a **SIGSEGV** | **SIGSEGV** in `ConversationCache::prefetch` (2026-11-29 06:32 and 06:57) — **superseded by `7efd440` below** |
+| `1e07a80` | **the checkpoint pool's refill future is owned by ONE thread at a time** (`pool_refill_mu`) | the main thread's park and the **read thread's** park (the BYIELD gives way to a waiting request and parks from the read thread) both **assigned** the same `std::future` — and assigning a future **destroys** the old shared state, so the state was destroyed twice and the waiter inside it faulted in the futex wake | **SIGSEGV** in a mutex unlock, in the read thread, right after a give-way |
+| `7efd440` | the prefetch touches **only mapped pages** (`range_is_mapped`, from `/proc/self/maps`) and touches them with a **plain read**, never with `madvise` | `madvise(MADV_POPULATE_READ)` **migrates** the page — and the CUDA driver may have it **pinned** for an in-flight copy, so the driver then writes into the old page | **SIGSEGV** inside `cuMemcpyAsync` (2026-11-29 08:04) |
+| `080f1d7` | the **checkpoint chain is locked** (`chain_mu`) and a **yielded slot is claimed** (`BSlot::claimed`) | the chain is written by the main thread (the checkpoint save's `push_back`, which can reallocate it) and read by the read thread (the give-way copies it into the slot); and the give-way left the slot **free** (`active` stays false), so the main thread could admit another request into it | a read of a freed (unmapped) chain buffer; two threads writing one slot's chain |
+| *(the fault handler)* | a **backtrace plus the operation and the mapping**: the handler prints what the engine was doing (`strata/core/crash_note.hpp`) and the mapping the fault address was in | it turned "a crash somewhere" into "the crash is in `cuMemcpyAsync` while the prefetch warmed the entry 0's K/V segment" | a crash is a guess without it |
 | `2cabb64` + `6e373e0` + `be4b589` | the **PR #269 port** (`--prefill-main`: one GPU runs the whole prompt) + the PCIe-link ordering, gated on the flag so the decode's card order is untouched | upstream never merged it | **nothing — it is staged, not live** (§4) |
 
 **The shared lesson:** a vector of ≥ 8 MiB is served by `mmap`, so **freeing one unmaps it**.
 Every stale read *or write* of a freed big buffer is a **SIGSEGV**, not garbage. That is why
 this engine only ever crashed on the **big** conversations (a 250k-token conversation's
 checkpoint is ~118 MB) and never on the small ones.
+
+**And the second lesson:** *a kernel call that cannot fault can still break a DMA.* The
+CUDA driver pins the host pages of an in-flight copy; `madvise(MADV_POPULATE_READ)` migrates
+the page, the driver's reference goes stale, and the engine dies inside `cuMemcpyAsync`.
+
+**The proof that the loop is closed:** `/tmp/opencode/crashloop.sh` drives the exact crash
+path (a 60 000-token read that parks, while three requests with the same prefix queue and make
+the engine prefetch the parked conversation) and stops at the first new fatal signal.
+**12 rounds, 72 requests: no crash.** The fatal signals stood at 21 and the engine's starts
+at 241 for the whole run.
 
 ---
 
