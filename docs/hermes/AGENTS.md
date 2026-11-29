@@ -4721,6 +4721,34 @@ declaration first — so anything that JOINS a thread must be declared before ev
 thread touches.* The same rule bit the checkpoint pool's refill future (fixed in `1e07a80`) and
 the `part_mu` (fixed here).
 
+### The eleventh site: a stale callback holding a destroyed mutex (the diagnosis that named it)
+
+The 10:45 crash had the same signature — **a fault inside a mutex unlock**, in a spawned thread —
+and this time the handler's mapping dump named the object:
+
+```
+strata: the fault address is NOT mapped; the nearest mapping below it:
+7798b1dff000-7798b258d000 rw-p 00000000 00:00 0        <- the heap's top
+strata: fatal signal 11 at 0x7798b25ff2c8                <- 712 bytes PAST it
+```
+
+**A mutex object 712 bytes past the end of the heap = a mutex whose memory was freed.** And the
+thread was the **prompt read** (`main::{lambda#3}` = `read_part`).
+
+**Why a read thread touches a destroyed mutex:** the prefill's **stage tasks** call the request's
+`on_stage_chunk` callback, and that callback captures the request's `part_mu`. A stage task from
+an **earlier** request can still be running (the pipeline's drain joins them, but a read that ends
+early — an error, a cancellation — can leave one behind), and it calls the callback it was given:
+the **previous** request's, whose mutex is gone.
+
+**The fix (`08642eb`): `part_mu`, `part_at` and `chain_mu` are now function-local STATICS**, so
+they outlive every request (`part_at` is cleared per request, so it still holds one request's
+parts).
+
+**And the rule, now twice learned:** *a lock that a thread can touch must outlive the object the
+thread's callback captures.* The first time it was the declaration order (`part_mu` before
+`ckpt_threads`), the second time it was the lifetime itself (the lock must outlive the request).
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door
