@@ -11533,6 +11533,11 @@ int main(int argc, char** argv) {
         // a reporter's prompts failed there every time and passed with --short-read 0.
         bool nf_prompt_windows = false, short_read_off_once = false;
         std::vector<ConvCheckpoint> checks;
+        // The live checkpoint chain is written by the MAIN thread (the checkpoint save pushes to it) and
+        // read by the READ thread (the BYIELD copies the chain into the slot it gives way to).  A push_back
+        // can reallocate the vector, so the reader could walk a freed buffer - and a freed buffer of
+        // >= 8 MiB is UNMAPPED, so the read is a SIGSEGV, not garbage.  One mutex for both sides.
+        std::mutex chain_mu;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
         strata::prefill::KvaFloorRegistry kva_floors;
@@ -12135,6 +12140,7 @@ int main(int argc, char** argv) {
             } else if (L == tail_ckpt_len) {
                 tail_ckpt_len = -1;   // the flagged tail was dropped and a normal checkpoint takes its length
             }
+            { std::lock_guard<std::mutex> lk(chain_mu);
             checks.push_back(std::move(c));
             const Clock::time_point te0 = Clock::now();
             const size_t before_evict = checks.size();
@@ -12173,6 +12179,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata trace: checkpoint at %lld: %zu evicted in %.1f ms\n", (long long) L,
                              before_evict - checks.size(), ms);
             }
+            }   // the chain's lock (the read thread may read it)
             return true;
         };
         // STRATA_SPLIT_MTP_BATCH=1 (default off): the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv)
@@ -13770,6 +13777,11 @@ int main(int argc, char** argv) {
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
             // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
             bool partial = false, partial_from0 = false;
+            // A slot the BYIELD gave way to: it holds the part of a read so far and its conversation's
+            // checkpoints, and NOBODY else may take it until that request's admission resets the slot.
+            // Without the claim the main thread could admit another request into it (and the BGEN handler
+            // only looks at `active`), and the two would write the same slot's checkpoint chain.
+            bool claimed = false;
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
@@ -15010,7 +15022,7 @@ int main(int argc, char** argv) {
                 const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
-                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || bs[(size_t) b].claimed || mn < 1 || e2 == e1) {
                     std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                     std::fflush(stdout);
                     continue;
@@ -15974,6 +15986,7 @@ int main(int argc, char** argv) {
                         resume_plan_at = slot_tokens;
                         resume_plan_end = resume_plan.to;
                         bs[(size_t) slot_source].partial = false;
+                        bs[(size_t) slot_source].claimed = false;   // the slot is this request's again
                         bs[(size_t) slot_source].partial_plan = {};
                     }
                     // the slot's checkpoints come along (the one continued from, and any shorter one: prefixes of what
@@ -16928,20 +16941,26 @@ int main(int argc, char** argv) {
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+                    // The slot is claimed for this request before anything is written into it: the main
+                    // thread's BGEN handler must not pick it (it would overwrite the partial conversation).
+                    if (can) bs[(size_t) ys].claimed = true;
                     if (can) park_slot(ys);   // the conversation the slot holds, before this read overwrites it
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
                         sl = BSlot{};
+                        sl.claimed = true;   // the reset above cleared it: the slot is still this request's
                         sl.ids = std::move(pre);
                         sl.cached = true;
                         sl.partial = true;
                         sl.partial_from0 = read_from == 0 || resumed_from0;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
+                        { std::lock_guard<std::mutex> lk(chain_mu);   // the main thread may push to the chain
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
                                 sl.checks.push_back(c);
+                                }
                         yielded_at = q;
                         yielded_slot = ys;
                         std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
@@ -16951,6 +16970,7 @@ int main(int argc, char** argv) {
                         return true;
                     }
                     if (can) bs[(size_t) ys].cached = false;   // half written
+                    if (can) bs[(size_t) ys].claimed = false;   // not given way: the slot is free again
                     std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     return false;
