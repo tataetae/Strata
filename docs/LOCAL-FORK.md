@@ -56,6 +56,7 @@ Each row: the commit, what it does, the measured effect, and **what breaks witho
 | `cded68a` | the **park's chain copy** is under the chain's lock | the read thread erases a checkpoint when it is evicted (the eviction frees its ~118 MB — **unmapped**) while the main thread's park copies the chain | a copy of a freed checkpoint: a SIGSEGV |
 | `34124f6` | the **admission's chain read** (`best = &checks[i]`) and its copy (`c = *best`) are under the chain's lock | the pointer into the chain dangled when the read thread erased a checkpoint in between | a copy of a freed checkpoint: a SIGSEGV |
 | *(the fault handler)* | a **backtrace plus the operation and the mapping**: the handler prints what the engine was doing (`strata/core/crash_note.hpp`) and the mapping the fault address was in | it turned "a crash somewhere" into "the crash is in `cuMemcpyAsync` while the prefetch warmed the entry 0's K/V segment" | a crash is a guess without it |
+| `5bad1ae` | **the stage threads' owner (`StageThreads ckpt_threads`) is declared BEFORE the mutexes they use** (`part_mu`, `part_at`) | the scope's exit destroys the later declaration first, so the mutex was destroyed **before** the threads were joined → a thread unlocked a destroyed mutex | **SIGSEGV** in a mutex unlock (2026-11-29 09:50) |
 | *(the serve layer)* | **`POST /v1/prefetch`** — render + tokenize a conversation's head and send the PRE hint, so a conversation can be warmed **without a request** | it is what makes a **session switch** fast: the page-in happens while the user reads | the switch's next turn is a 2–3 minute cold read |
 | `2cabb64` + `6e373e0` + `be4b589` | the **PR #269 port** (`--prefill-main`: one GPU runs the whole prompt) + the PCIe-link ordering, gated on the flag so the decode's card order is untouched | upstream never merged it | **nothing — it is staged, not live** (§4) |
 
@@ -67,6 +68,10 @@ checkpoint is ~118 MB) and never on the small ones.
 **And the second lesson:** *a kernel call that cannot fault can still break a DMA.* The
 CUDA driver pins the host pages of an in-flight copy; `madvise(MADV_POPULATE_READ)` migrates
 the page, the driver's reference goes stale, and the engine dies inside `cuMemcpyAsync`.
+
+**The rule this box learned the hard way:** *in C++, the scope's exit destroys the later
+declaration first — so anything that JOINS a thread must be declared before everything that
+thread touches.* It bit the checkpoint pool's refill future (`1e07a80`) and `part_mu` (`5bad1ae`).
 
 **The give-way is OFF** (`STRATA_BATCH_YIELD_CHUNKS=0` in the live profile's `env` block): it was the
 trigger of every crash — the only path where the **read thread** writes into a batch slot while

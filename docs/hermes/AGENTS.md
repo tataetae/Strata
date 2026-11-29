@@ -4705,6 +4705,22 @@ captured head, so it cannot be warmed (the answer is "no head captured for this 
 yet"); and a conversation that was never parked has nothing to warm — the first turn after an
 engine restart is always a cold read.
 
+### The tenth site: a mutex destroyed while a thread still used it (the declaration order)
+
+The 09:50 crash had the same signature as the pool's future one — **a fault inside a mutex
+unlock** (`__lll_lock_wake_private`), in a spawned thread — and the cause was the same *kind* of
+bug: **an object that JOINS the threads was declared AFTER the mutexes those threads use.** The
+scope's exit destroys the **later** declaration first, so `part_mu` (the mutex the stage threads
+lock) was destroyed **before** `ckpt_threads` (whose destructor joins them) → a stage thread
+still running unlocked a destroyed mutex.
+
+**The fix (`5bad1ae`): `StageThreads ckpt_threads;` is declared BEFORE `part_mu`/`part_at`.**
+
+**The rule this box has now learned the hard way:** *in C++, the scope's exit destroys the later
+declaration first — so anything that JOINS a thread must be declared before everything that
+thread touches.* The same rule bit the checkpoint pool's refill future (fixed in `1e07a80`) and
+the `part_mu` (fixed here).
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door
