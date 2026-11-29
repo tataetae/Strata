@@ -11996,6 +11996,13 @@ int main(int argc, char** argv) {
         // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
         // the next, so each stage saves its own part when IT reaches a checkpoint position (the same rule as below:
         // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
+        // The stage threads (STRATA_CKPT_THREADS) lock part_mu and part_at below.  The scope
+        // exit destroys the LATER declaration first, so the object that JOINS those threads has
+        // to be declared BEFORE the mutexes they use - otherwise the threads are still running
+        // when the mutex is destroyed, and their unlock faults (a SIGSEGV in a mutex unlock:
+        // the crash of 2026-11-29 09:50).
+        StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
+
         std::mutex part_mu;
         std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
@@ -12019,7 +12026,6 @@ int main(int argc, char** argv) {
                        ") - a GPU hang; on Windows the driver is then reset";
             return false;
         };
-        StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             // The chain is written here (a push AND an eviction, which frees a checkpoint's
             // ~118 MB - unmapped) and it is COPIED by the park.  One lock for both.
