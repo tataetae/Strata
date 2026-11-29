@@ -559,6 +559,7 @@ const PHASE_LABELS = {
   idle: "Idle",
   mixed: "Mixed (read + decode)",
   unavailable: "engine down",
+  restarting: "engine restarting",
   stale: "stale",
 };
 
@@ -585,6 +586,16 @@ function inferenceHeadline(sample) {
   if (activity.status === "unavailable") {
     const why = activity.error || activity.reason || activity.summary || "engine not answering";
     return { text: `engine down · ${why}`, state: "unhealthy" };
+  }
+  if (activity.engine_restarting === true) {
+    // The engine is not answering because it is restarting (it crashed, or it is loading
+    // its weights again).  This is a different fact from "the sample failed", and the
+    // panel must say so: the age of the last good sample is the honest number.
+    const since = Number(activity.last_seen_age_seconds);
+    return {
+      text: `engine restarting · ${Number.isFinite(since) ? `last seen ${since.toFixed(0)}s ago` : "no live sample"}`,
+      state: "unhealthy",
+    };
   }
   const age = Number(sample.age_seconds);
   const limit = Number(sample.stale_after_seconds) || STALE_AFTER_SECONDS;
@@ -773,16 +784,21 @@ function renderInferenceActivity(sample) {
   // than 6 s is not a live phase, and it has to say so with the age instead of a phase.
   const ageSeconds = Number(sample.age_seconds);
   const stale = sample.stale === true || !Number.isFinite(ageSeconds) || ageSeconds > STALE_AFTER_SECONDS;
+  // The engine is restarting: the API returns the last known state, clearly flagged, plus
+  // the parts that do not depend on the engine (the chats in flight, Hindsight).  The panel
+  // renders those and says the engine is down, instead of going blank - an empty panel
+  // cannot be told apart from "the sample failed".
+  const restarting = Boolean(activity) && activity.engine_restarting === true;
   const available = Boolean(activity) && activity.status !== "unavailable" && !stale;
   const generated = sample.generated_at ? new Date(sample.generated_at).toLocaleTimeString() : "—";
   const headline = inferenceHeadline(sample);
   $("inference-status").className = `badge ${statusClass(headline.state)}`;
   $("inference-status").textContent = headline.text;
   $("inference-updated").textContent = `${generated} · sample age ${Number.isFinite(ageSeconds) ? ageSeconds.toFixed(1) : "—"} s`
-    + (available ? "" : ` · ${activity ? (activity.error || activity.summary || activity.status) : (sample.error || "no inference sample in payload")}`);
+    + ((available && !restarting) ? "" : ` · ${activity ? (activity.error || activity.summary || activity.status) : (sample.error || "no inference sample in payload")}`);
   // Hindsight is a separate service and gets rendered even when inference is unavailable.
   renderHindsightCard(sample);
-  if (!available) {
+  if (!available && !restarting) {
     // Never present a stale reading as current activity.
     promptCacheEvidence = "Prompt cache (RAM): unknown";
     const summaryEl = $("strata-summary");
@@ -1054,7 +1070,12 @@ function renderInferenceActivity(sample) {
       <div class="bar gpu-activity-bar" aria-label="${percent == null ? "No prompt in progress" : `${percent} percent of the prompt processed`}"><span style="width:${percent ?? 0}%"></span></div>
       <div class="gpu-device-detail"><span>${busy ? (slot.session_title ? `Session: ${esc(slot.session_title)}` : (typeof slot.generated === "number" ? `Generated ${esc(slot.generated.toLocaleString())} tokens` : "Session not tagged by the engine")) : (deferredCount > 0 ? "Handover — slot free, not scheduling" : "No active request")}</span><span>${esc(tokenText)}</span><span>${busy && typeof slot.tok_s === "number" ? `${esc(slot.tok_s.toFixed(1))} tok/s` : ""}</span><span>${esc(clientText ?? `Client: unknown`)}</span>${slot.hindsight_operation ? `<span>Hindsight: ${esc(opText)}</span>` : ""}</div>
     </article>`;
-  }).join("");
+  }).join("")
+    // The engine is restarting: there is no live slot state, and the last known one
+    // must not be drawn as if it were current.
+    + (restarting ? `<span class="hint">The engine is restarting - the slot state is not live.`
+      + (Number.isFinite(Number(activity.last_seen_age_seconds)) ? ` Last live sample ${Number(activity.last_seen_age_seconds).toFixed(0)}s ago.` : "")
+      + `</span>` : "");
   renderInferenceRequestHistory(activity.request_capture);
   const rows = [["What it is doing now", activity.summary], ["Connected client", clients]];
   if (progress) {

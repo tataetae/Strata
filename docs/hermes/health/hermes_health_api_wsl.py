@@ -2043,7 +2043,7 @@ def _strata_activity() -> dict[str, Any] | None:
     elif _busy:
         for _slot in _busy:
             _slot["attributed"] = "engine-wide"
-    return {
+    out = {
         "status": "busy" if running else "idle",
         "phase": phase,
         # The engine's own words, unedited, so the panel can name a phase this layer folded away
@@ -2060,6 +2060,11 @@ def _strata_activity() -> dict[str, Any] | None:
         "server": _llama_server_config(),
         "vram_budget": None,
         "queue": {"processing": int(running), "deferred": int(queued)},
+        "chats": _strata_queue_view(),
+        # W8 (owner 2026-11-28): PRE/floor/token/cold telemetry, parsed from the engine
+        # log for the CURRENT boot only. Additive: absent/null when unavailable, never
+        # a fabricated zero. The panel must label it cumulative-since-boot.
+        "prefetch": _prefetch_view(),
         "clients": _strata_clients(),
         "prompt_cache": _strata_prompt_cache(data.get("cache") or {}),
         "expert_cache": _expert_occupancy(engine),
@@ -2081,6 +2086,133 @@ def _strata_activity() -> dict[str, Any] | None:
         "sampled_at_epoch": int(time.time()),
         "stale_after_seconds": 6,
     }
+    # The last GOOD sample, kept so a restart can say what the engine was doing when it went
+    # down instead of showing an empty panel.  The engine's own RAM holds the conversation
+    # cache, so a restart also empties it: the parked count in the fallback is history, not
+    # a live figure, and the panel is told so by the `engine_restarting` flag.
+    ACTIVITY_STATE["strata_last_activity"] = out
+    ACTIVITY_STATE["strata_last_activity_at"] = time.time()
+    return out
+
+
+def _prefetch_view() -> dict[str, Any] | None:
+    """PRE/floor/token/cold block from the engine log (W8), cached 60 s.
+
+    The parse reads only the current-boot tail of a ~15 MB log and the journal;
+    it must never raise into the health payload — a failure is `None`, which the
+    panel renders as 'no data', not as zeros.
+    """
+    cached = ACTIVITY_STATE.get("prefetch")
+    cached_at = ACTIVITY_STATE.get("prefetch_at")
+    now = time.monotonic()
+    if isinstance(cached, dict) and isinstance(cached_at, (int, float)) and now - cached_at < 60:
+        return cached
+    try:
+        import strata_prefetch_telemetry as _pt
+        block = _pt.parse_engine_log()
+        block["restarts_today"] = _pt.engine_restarts_today()
+        block["status"] = "ok"
+        block["basis"] = "cumulative since current engine boot; log has no per-line timestamps so nothing here is a rate"
+    except Exception:  # noqa: BLE001 - additive field: absence is honest, a guess is not
+        block = None
+    ACTIVITY_STATE["prefetch"], ACTIVITY_STATE["prefetch_at"] = block, now
+    return block
+
+
+def _strata_restarting_activity(error: str | None = None) -> dict[str, Any]:
+    """The engine is not answering: it crashed, or it is loading its weights again.
+
+    The panel must never present a stale reading as a current one, but it must not go
+    BLANK either: an empty panel cannot be told apart from "the sample failed", and the
+    owner asked for the engine's real state.  So this returns the last known live block,
+    clearly marked as a restart, with everything that does NOT depend on the engine
+    refreshed from its own source (the chats in flight come from the clamp proxy, which is
+    its own process; Hindsight has its own service; the counters come from the engine log
+    on this host).  Nothing from the dead engine is presented as live.
+    """
+    last = ACTIVITY_STATE.get("strata_last_activity")
+    seen_at = ACTIVITY_STATE.get("strata_last_activity_at")
+    now = time.time()
+    out: dict[str, Any] = {
+        "status": "restarting",
+        "phase": "restarting",
+        "engine_state": "restarting",
+        "engine_restarting": True,
+        "error": error or "The inference engine is not answering (it is restarting)",
+        "slot_count": None,
+        "slots_processing": 0,
+        "in_flight": 0,
+        "slots": [],
+        "prompt_progress": None,
+        "generation": None,
+        "last_prefill": None,
+        "server": None,
+        "vram_budget": None,
+        "queue": {"processing": 0, "deferred": None},
+        # The clamp proxy is a separate process: it still knows which chats are in flight.
+        "chats": _strata_queue_view(),
+        # The log is on this host and the parse does not need a live engine.
+        "prefetch": _prefetch_view(),
+        "clients": _strata_clients(),
+        "prompt_cache": {"status": "unavailable"},
+        "expert_cache": None,
+        "tokens": _token_usage(),
+        "rates": _rate_stats(),
+        "served": {"status": "unavailable"},
+        "history": {"hourly": _hourly_history()},
+        "session": None,
+        "hindsight_operation": None,
+        "hindsight": _hindsight_queue(),
+        "summary": "the engine is restarting - this is the last known state, not a live one",
+        "source": "strata-restarting",
+        "sampled_at": iso_utc(),
+        "sampled_at_epoch": int(now),
+        "stale_after_seconds": 6,
+        "last_seen_at": None,
+        "last_seen_at_epoch": None,
+        "last_seen_age_seconds": None,
+        "previous_phase": None,
+        "previous_summary": None,
+    }
+    if isinstance(last, dict):
+        out["last_seen_at"] = last.get("sampled_at")
+        out["last_seen_at_epoch"] = last.get("sampled_at_epoch")
+        out["previous_phase"] = last.get("phase")
+        out["previous_summary"] = last.get("summary")
+        # The engine's identity and the cumulative counters survive a restart.
+        out["server"] = last.get("server")
+        out["served"] = last.get("served") or out["served"]
+        out["history"] = last.get("history") or out["history"]
+        out["session"] = last.get("session")
+        out["last_slots"] = last.get("slots")
+    if isinstance(seen_at, (int, float)):
+        out["last_seen_age_seconds"] = round(max(0.0, now - float(seen_at)), 1)
+    return out
+
+
+def _strata_queue_view() -> dict[str, Any]:
+    """Who is waiting and who is generating, by chat title.
+
+    The engine counts requests but cannot name its callers; the clamp proxy on 8081
+    sees every request Hermes sends and resolves it back to the session that owns
+    it, so it can name the chats. Read-only; a miss is a missing title, never a
+    missing panel.
+    """
+    cached = ACTIVITY_STATE.get("strata_queue")
+    cached_at = ACTIVITY_STATE.get("strata_queue_at")
+    now = time.monotonic()
+    if isinstance(cached, dict) and isinstance(cached_at, (int, float)) and now - cached_at < 2:
+        return cached
+    url = os.environ.get("STRATA_QUEUE_VIEW_URL", "http://127.0.0.1:8081/queue")
+    try:
+        with urlopen(Request(url, headers={"User-Agent": "HermesHealthApi/1.0"}), timeout=5) as response:
+            payload = json.load(response)
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        payload = cached if isinstance(cached, dict) else {"status": "unavailable",
+                                                         "reading": [], "generating": []}
+    ACTIVITY_STATE["strata_queue"] = payload
+    ACTIVITY_STATE["strata_queue_at"] = now
+    return payload
 
 
 def inference_activity_details() -> dict[str, Any]:
@@ -2097,6 +2229,8 @@ def inference_activity_details() -> dict[str, Any]:
         "server": None,
         "vram_budget": None,
         "queue": {"processing": None, "deferred": None},
+        "chats": {"reading": [], "generating": [], "status": "unavailable"},
+        "prefetch": None,   # W8: engine unreachable — no block, not a zero
         "clients": [],
         "prompt_cache": {"status": "unavailable"},
         # The served block has to exist even when the engine is down, or the panel would show a
@@ -2113,8 +2247,10 @@ def inference_activity_details() -> dict[str, Any]:
     }
     runtime = get_runtime_config()
     if runtime.get("status") != "healthy":
-        activity["error"] = runtime.get("error", "Configured inference runtime is unavailable")
-        return activity
+        # The engine is down or still loading its weights.  Return the restart view instead
+        # of an empty block: the panel then says WHY it is empty and still shows the parts
+        # that do not depend on the engine (the chats in flight, Hindsight, the counters).
+        return _strata_restarting_activity(runtime.get("error"))
     # Strata answers on this path: its own live block carries the progress that the
     # llama.cpp-shaped /slots payload does not.
     strata_activity = _strata_activity()

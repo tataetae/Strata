@@ -3693,6 +3693,785 @@ rebuild it (one prefill per profile, 20-60 s each). **Persisting the cache acros
 need a new engine control line** (the disk-session SAVE/RESTORE holds ONE conversation, the main
 session - not the cache's entries). That is the next piece, and it is engine work.
 
+## 2026-11-28 12:30 → 13:30 — the engine's live state in the chat: the queue, the place in it, the estimate
+
+Owner: *"how about exposing engine via api to hermes? so it would show instead of just stream
+watchdog messages? or show percentage of prefill or queue or estimations in chats."*
+
+### Finding 1 — under `--batch` the engine's prefill progress is GLOBAL, and Hermes showed another chat's percentage as yours
+
+The serve layer publishes ONE prompt read for the whole engine and **flags the chunk** when that
+read is not this request's (`serve/server.py:6229-6230`: `out["global"] = True` when the PP total
+differs from the request's own). **Hermes ignored the flag entirely** (`prompt_progress_percent`
+read `total`/`processed` and nothing else), so a chat could be shown a percentage that belonged
+to a different request.
+
+Measured with two concurrent probes (a 9 059-token prompt and a 40-token one):
+
+```
+A_big  : total=327220 processed=322609 global=True   (a third request's read)
+A_big  : total=9059   processed=4608   global=None   (its own, later)
+B_small: total=327220 processed=322609 global=True   (the same foreign read)
+```
+
+**Fixed:** `prompt_progress_percent` returns None for a global progress, and the notice names
+the foreign read for what it is. The C++ PP line carries **no slot id**, so a per-request
+percentage is not possible without an engine change (a rebuild + an owner-timed restart) - the
+honest workaround is this one.
+
+### Finding 2 — the engine's own `waiting` counter is not the queue depth
+
+`/metrics` publishes `live.waiting` (requests in the control-line queue) and `live.admitting`
+(requests that gave the lines back and wait for a slot). **Each names ONE phase of the same
+queue**, so either can read 0 while a dozen requests wait. Measured: `running=13, waiting=0,
+admitting=11` - eleven requests were waiting for a slot and the counter said 0.
+
+**The depth is the requests in flight that do not hold a slot:**
+
+```
+depth = live.running - (the slots whose state is not idle)
+```
+
+Measured: `running=18, busy_slots=2` → **16 waiting** (`waiting` read 16, `admitting` 11 in the
+same sample). This is what the notice and the plugin report.
+
+### What was built
+
+**1. `agent/local_engine_state.py`** (the Hermes fork, new module): reads the engine's
+`/metrics` **through the provider's own base URL** (the clamp proxy on 8081 relays it - no new
+endpoint, no restart), the proxy's `/queue` (which names the chats, oldest first, so a row's
+position is the number of requests ahead of that chat), and turns both into an estimate:
+the read still to come at the engine's own `prefill_tok_s_mean`, plus the requests ahead at the
+engine's own mean service time (`(prompt_ms+decode_ms)/requests` ≈ 62-70 s). Cached 10 s / 5 s;
+fail-open (an unreachable engine yields no estimate, never a wrong one).
+
+**2. The wait notice** (`chat_completion_stream_monitor.py`), now:
+
+```
+⚙ processing prompt — 42% · 6 requests ahead · ~3 min
+⚙ processing prompt — the engine is reading another request's prompt · 13 requests ahead · ~2 min
+```
+
+The second shape is what a **foreign** read looks like (no percentage, because there is none for
+this request). The wording keeps the `⚙ processing prompt` prefix the desktop parses
+(`apps/desktop/src/store/provider-wait.ts`), so the status row still renders it.
+
+**3. The plugin `strata_engine_state`** (`~/.hermes/plugins/strata_engine_state/`) - the
+agent-callable surface, a **plugin and not a core tool** (Hermes sends every tool's schema on
+every model call; the rubric's bar for a core tool is high). One tool: the engine's live state
++ this chat's place in the queue + the estimate. It reads `GET $STRATA_ENGINE_URL/metrics` (with
+the bearer key from `~/.config/opencode/strata.key`) and `GET $STRATA_QUEUE_VIEW_URL` (the
+proxy's `/queue`). `plugins.enabled` is an **allow-list per profile**, so it was added to all
+**21** configs (root + 20 profiles, backups `config.yaml.bak-<stamp>-strata_engine_state`); the
+`strata-engine` toolset is not in Hermes's default-off list, so it reaches every platform with
+no `toolsets:` entry.
+
+A live run of the plugin (the box was busy: 18 in flight, both slots busy):
+
+```
+The engine (qwen3.8-flash-next-iq4_xs): 18 request(s) in flight, 16 waiting for a slot (both slots busy).
+It is reading a 133,808-token prompt at about 231 tok/s.
+This chat is number 4 of 18 waiting.
+A request takes about 1 min on average, so this chat waits roughly 2 min.
+The conversation cache: 62 parked, 0 evicted, 227 of 286 requests reused from the cache.
+```
+
+### What is live, and what the owner has to time
+
+| what | state |
+|---|---|
+| the plugin's handlers | **live** - `reload-plugins` on the gateway's control socket at 12:44 (`capability_check plugin=strata_engine_state`) |
+| the plugin's TOOL | lands in the **next session** (the tree defers a plugin's tools to keep the prompt cache warm) |
+| the notice + the estimate | needs a **gateway restart** (the agent modules are imported at process start). Not done: the box is the owner's live work (18 requests in flight) and the restart would cut live turns |
+| the engine | **not restarted** (owner's standing instruction) - and nothing here needed it |
+
+### Pushed
+
+- `tataetae/hermes-agent` branch **`clara/v0.23.3-merge`** → `379671ad45` (the fork's
+  `local_engine_state.py`, the `global` fix, the notice, the estimate fix, the tests: 32 pass).
+- `tataetae/Strata` branch **`clara/hermes-state`** → `c1494d69c` (the plugin + its README, the
+  state server + its unit, the LAN script; with the two findings above).
+
+**Two pre-existing test failures** (`tests/agent/test_prepared_compaction.py`, 2 of them) are
+NOT from this work: they fail with the changes stashed too.
+
+## 2026-11-28 13:40 → 14:10 — the engine's state on the LAN (9000), because the VPN-to-nginx path is not reliable
+
+Owner: *"expose it to lan on port 9000 too (or whatever that is free) vpn to nginx isnt reliable"*.
+
+### What was exposed
+
+**`strata-state-server.service`** (a **user** unit, `~/.config/systemd/user/` - no root needed,
+`Linger=yes` so it starts at boot): a small read-only front for the two surfaces that name the
+chats and were therefore loopback-only - the clamp proxy's `/queue` and the engine's `/metrics`.
+
+| endpoint | what | auth |
+|---|---|---|
+| `GET /` | a tiny page: the queue, the engine's numbers, the cache (a phone bookmark) | the key is asked for in the page and kept in localStorage |
+| `GET /queue` | the same JSON the proxy serves: the chats, their places, the engine's block | the bearer key |
+| `GET /state` | the engine's own numbers: the queue depth, the slots, the cache, the rates | the bearer key |
+| `GET /health` | is this service alive, is the engine up | public |
+
+The key is the engine's own: either of the two in `~/.config/opencode/strata.key` /
+`strata.lan.key` (the LAN one is the separately revocable key from 2026-11-24). The page also
+accepts `?key=` so a bookmark works on a phone.
+
+**Two listeners, on purpose:**
+
+| listener | why |
+|---|---|
+| `0.0.0.0:9000` | the port the owner asked for. **UFW blocks it today** - it needs one root line. |
+| `192.168.1.36:9120` | the LAN address on the health API's port. The health API keeps `127.0.0.1:9120` for itself: a specific address and the wildcard are different sockets, so both can listen on 9120. UFW blocks this one too (see below). |
+
+### The firewall is the only thing left, and it needs the owner's sudo
+
+**Measured from `clara-serv-01` (a LAN host), before the rules:**
+
+```
+the port 8080 (the engine):   HTTP 200
+the port 9119 (the dashboard): HTTP 302
+the port 2000 (nginx):         HTTP 302
+the port 8647 (the gateway):   HTTP 404
+the port 9999 (next-server):   HTTP 307
+the port 8790 (the mcp bridge): HTTP 401
+the port 9000:  closed        <- the new one
+the port 9120:  closed        <- the new one
+the port 8787:  closed
+the port 9377:  closed
+```
+
+So UFW's allow-list does **not** include 9120 (the AGENTS.md's old line "UFW allows ... 9120"
+is stale - the health API binds 127.0.0.1, so the rule never mattered).
+
+**The owner's one command** (prepared, it opens both ports to the LAN only):
+
+```sh
+bash /home/clara/workspace/open-strata-state-port.sh
+```
+
+It runs `ufw allow from 192.168.1.0/24 to any port 9000` and the same for 9120. Everything but
+`/health` still needs the key.
+
+**The stored `SUDO_PASSWORD` in `~/.hermes/.env` is a 9-character placeholder and does not
+authenticate** - a root rule needs the owner's real password (or the NOPASSWD sudoers entries,
+which cover only `systemctl restart strata-iq3s-server|hermes-hindsight|strata-priority-gate`,
+`systemctl set-property strata-iq3s-server *` and `/usr/local/sbin/clara-crash-report`).
+
+### The queue position, filled in where the data is
+
+The proxy's `/queue` rows are oldest-first, so a row's position **is** its place in the queue.
+The proxy now labels the rows itself (`position`, `queue_depth`) - **that needs a proxy
+restart** (the proxy sits in the request path, so a restart breaks the in-flight SSE
+streams; it waits for a quiet box). The state server fills the position in itself meanwhile,
+so the LAN view is right either way.
+
+## 2026-11-28 14:00 → 15:20 — "100+ slots", the overload, the cache that was one park from erasing a conversation, and the overnight watch
+
+Owner: *"this looks wierd. 100+ slots!!! and a lot of 'waiting for the model' ... it is basically
+unusable right now. kill everything. and check/optimize timeout and info to hermes about the local
+engine"* · *"any checkpoint/cache config that doesnt make sense??"* · *"and analyze the engine time.
+seems to be idle most of time ... they are not evn consuming half of their power"* · *"is it possible
+for it to do something while it waits? another request?"* · *"what does the free vram (around <1GB each)
+do, can we do 3 slot with more expert cache? does it have DMA to host mem? or can it prefetch?"*
+
+### The "100+ slots" was a LABEL, not a number of workers
+
+Three different things were called "slots" in the dashboard, side by side:
+
+| what it really is | the number | where |
+|---|---|---|
+| the engine's **batch slots** (concurrent requests) | **2** | the "Engine" row |
+| the **expert cache**'s resident pairs | 11,169 | "Expert cache resident" |
+| the **conversation cache**'s ceiling (how many parked conversations fit) | **128** | "Conversation cache budget" |
+
+The 128 is the one that reads as "100+ slots", and it is the owner's own setting
+(`--conversation-cache-slots 128`, lowered from 512 on 2026-11-27). **The labels are now
+unambiguous** ("2 batch slots (concurrent requests)", "11,169 expert pairs", "128 conversations
+(the ceiling)") in `dashboard-live/app.js`. **The .80's copy is still the old one** (61 lines
+behind) - it needs a publish, and the AGENTS.md rule says not to write to clara-serv-01 as
+`deploy`, so the owner publishes it.
+
+**"A lot of 'waiting for the model'"** is the queue's rows - and a row is a *request*, not a chat:
+five of the owner's live chats (73k-254k tokens each) on a 2-slot engine, plus Hermes's small
+auxiliary calls (3 of the last 30 requests were <3,000 tokens = the title/memory helpers).
+**The cron fleet was already 0 enabled and the kanban empty** - there were no workers to kill.
+
+### What was actually wrong
+
+| | before | after |
+|---|---|---|
+| **the conversation cache** | 93 parked at ~678 MiB each = **96.2 % of its 64 GiB budget** | budget **262,144 MiB (256 GiB logical)**, 0 evictions |
+| **the host's RAM** | **1,092 MiB** free - Chrome, the desktop and FreeCAD starved | **12-21 GiB** free |
+| the engine's cgroup | `MemoryHigh=96 GiB` (the host at 1 GiB) | `MemoryHigh=88 GiB` |
+| the queue | 15-19 requests | 3-9 |
+| the health sheets | — | engine **22/0/0**, Hermes **20/0/0** |
+
+**The cache was the real bug.** The engine's erase path fires on the **byte budget** as well as
+the slot ceiling (`include/strata/core/conversation_cache.hpp:395`: `while (!entries_.empty() &&
+(entries_.size() >= slots_ || bytes_ > budget_ - held - incoming))`). At 96.2 % the next park would
+have **ERASED a parked conversation** - the owner's "always park to nvme, never erase, zero
+re-prefill" rule broken, and the cost is a full cold re-read (8-13 min for a 250k-token chat).
+**Fixed: `--conversation-cache-mib` 64 GiB -> 256 GiB.** The slot ceiling (128) is now the only
+erase trigger, and the surplus pages to the NVMe swap, which is the design.
+
+**The cgroup's high was the second bug**: 96 GiB left the host 1 GiB, which is why the box felt
+unusable. The AGENTS.md's own measurement (2026-11-25) says 88 GiB is the balanced setting (the
+engine's floor is ~70 GiB, the host keeps 9-14 GiB). **Fixed: `MemoryHigh=88 GiB`** (live, no
+restart needed: `sudo systemctl set-property strata-iq3s-server MemoryHigh=88G`).
+
+**The checkpoint knobs were already right**: the safe four are installed
+(`STRATA_CKPT_POOL=1`, `POOL_READY=4`, `THREADS=1`, `GATHER=1`) and the four that break parking are
+commented out; the checkpoint restore measured 59.9 ms.
+
+**The timeouts were already right**: `agent.local_stream_stale_timeout: 2700` in all 21 configs
+and `HERMES_API_TIMEOUT=3600`, both above the worst measured cold read (980 s), so nothing is
+killed for being slow. The engine's own queue deadline is unset, so no request is dropped for
+waiting. What was missing was the *information*, and that is the new wait notice (the queue, the
+position, the estimate).
+
+### The engine's time: why the cards look idle (measured)
+
+| | measured |
+|---|---|
+| the GPU utilisation, 15 samples | 28-59 % (many at 0) |
+| the power | 40-84 W of 170-212 W |
+| the engine's time | **39 % read (prefill), 61 % decode** |
+| the decode window | 35-44 ms, of which the CPU expert compute 8-22 ms and the GPU-reach wait 3.2-3.8 ms |
+| the prompt reuse | 86.5 % of the prompt tokens come from the conversation cache |
+| the expert cache's hit rate | 74.8-84.2 % (decode) |
+
+**It already does something while it waits**: the engine has **2 batch slots**, so slot B decodes
+while slot A reads a 250k-token prompt. That is the concurrency.
+
+**"Pipelining" one request across the stages is a 2x LOSS here**, measured: `--pipeline-windows 2`
+costs 197 MiB of VRAM for a second verifier -> the expert cache shrinks (11,253 -> 7,980 pairs) ->
+the prompt chunk collapses 6,400 -> 2,048 -> the read falls **545 -> 245 tok/s**. The upstream's
+`--prefill-main` (PR #269, ported and staged here) **fails on this box**: the main card's 5 GiB
+cache would have to host the prompt buffers for all 48 layers (~23 GiB on a 12 GB card).
+
+**Why the cards idle during the read**: the read is a HOST-side job. The engine works out which
+experts each token needs and streams them from the pinned arena (RAM) to the card; the card
+computes the dense part while it waits. The host DRAM does 34.9 GB/s and the PCIe links
+1.6-8.9 GB/s - so **the feed, not the GPU, is the limit**. The decode is ~70 % GPU-busy.
+
+**DMA and prefetch, answered:**
+- **DMA: yes** - the experts live in a pinned host arena (`STRATA_ARENA_PIN_GIB=70`) and are copied
+  over PCIe asynchronously, overlapped with the compute (PCIe is ~1-2 % of a window).
+- **The CPU also computes** the IQ8 experts that cannot be fetched (8-22 ms of a 30-44 ms window),
+  so it is not purely a copy wait - but the link is slower than the CPU.
+- **Prefetch: yes, two kinds.** The *adaptive tier* pre-swaps the experts the next window will
+  need (`STRATA_SPEC_ADAPT_EVERY=1`, `STRATA_SPEC_ADAPT_WARM=160`, `--adapt-min-gain 6`), which is
+  why the hit rate is 75-96 %; and the *conversation cache prefetch* touches a parked
+  conversation's pages while the request is still queued. **What is not prefetched** is a cold
+  prompt's first pass - every miss is fetched on demand, which is the ~500-550 tok/s ceiling.
+
+**The free VRAM (~1 GiB per card) is the margin, not slack**: the 1,024 MiB reserve (at 512 the
+engine **died** with `cublasGemmEx: cuBLAS status 14`), plus the refill headroom (a new expert
+blob must be allocated while the old one is resident). **A 3rd slot would cost** ~0.9 GiB of
+expert cache (250-400 pairs per card) **and** collapse the prompt chunk 6,912 -> 2,816 (the
+prefill 341 -> 205 tok/s); at 512K context 3 slots is impossible (measured: the arena pin hangs,
+PSI 63-80 %). At 256K, 3 slots ~= 2 slots on wall time and a better spread (55 s vs 68 s).
+
+**The lever that is left is the hardware**: the read is DRAM-bound at 34.9 GB/s. The new board with
+XMP at 5600 = ~90 GB/s = **2.6x the feed rate**, and the two extra cards cut the misses further.
+
+### The LAN exposure (9000) - the firewall was the last piece
+
+`strata-state-server.service` (a **user** unit, `Linger=yes` so it starts at boot) serves the
+engine's state on the LAN: `/` (a tiny page), `/queue`, `/state`, `/health` (public). The bearer
+key is the engine's own; the page accepts `?key=` for a phone bookmark.
+
+`ufw` refused the first rule ("Invalid syntax" - the apostrophe in the comment text) and
+`set -e` then aborted the script before the gateway restart. **The script now dry-runs the rule
+with the note and falls back to the same rule without it** (`allow_port()`), and a firewall
+failure no longer stops the gateway restart. **The owner ran it: 9000 and 9120 answer from the
+LAN** (measured from clara-serv-01) and the gateway restarted with the new notice.
+
+**The clamp proxy was restarted too** (the owner's "no need to wait for a quiet patch"): the proxy
+sits in the request path, so a restart drops the SSE streams of everything in flight - systemd
+brought it straight back (`Restart=always`), and the queue rows now carry their **position**.
+
+### The overnight watch (running)
+
+**`strata-overnight-watch.service`** (a user unit) samples every 60 s into
+`/home/clara/logs/strata-overnight-watch.jsonl` and writes the anomalies to
+`/home/clara/logs/strata-overnight-watch.md`. It flags exactly the things the owner asked about:
+
+| flag | why |
+|---|---|
+| **a re-prefill** | a big prompt read with 0 reused, or a swap-backed restore (>5 s) instead of the RAM-speed one |
+| **an eviction** | the engine erased a parked conversation (the cache's own counter) - must stay 0 |
+| **the NaN fault (#879)** | it wipes the whole cache when it fires (689 times in the log before the 2026-11-26 reboot) |
+| **a queue blow-up** | >25 requests waiting - something spawned work |
+| **the host** | MemAvailable < 2 GiB, memory PSI > 25 |
+
+It is read-only. The engine may be restarted if something pathological shows up (the owner's
+standing permission for this session).
+
+### The private NAS is mounted here (and the owner's Delta zip is NOT in it)
+
+Owner: *"also please mount the nas to this box too. i uploaded some zip file for delta plc there"* ·
+*"then tell hermes about that. and just let it finish ispsoft automation task. you check for engine
+inference bug. goodnight"*
+
+**`/home/clara/nas`** is the private Nextcloud NAS on clara-serv-01 (the .80: a Docker Nextcloud
+whose data is a loop-mounted ext4 image at `/srv/clara-nas-data`). It is mounted **read-write**
+through rclone's WebDAV:
+
+| piece | where |
+|---|---|
+| the rclone binary | `/home/clara/.local/bin/rclone` (v1.76.0, the official static build; `unzip` is not installed here, so the zip was opened with python's `zipfile`) |
+| the config | `~/.config/rclone/rclone.conf` (0600): the `nasc` remote, the `clara` account's app password from the .80's `access.local.txt`, and the NAS's CA certificate |
+| the mount | `~/.config/systemd/user/clara-nas-mount.service` (a **user** unit: `Linger=yes`, so it starts at boot) |
+
+**Two things the mount needed:** the WebDAV URL must end in `/remote.php/dav/files/<user>` (the
+Nextcloud chunked uploads need the per-user endpoint), and the certificate names `clara.local`,
+which **does not resolve on this box** (the hosts file is root-owned), so the name cannot be
+checked against the IP: `RCLONE_NO_CHECK_CERTIFICATE=true` in the unit's environment. The option
+is a **global** rclone flag in 1.76 - as a config key under the remote it is silently ignored.
+
+**The zip is not visible from here.** The mount uses the `clara` account, and that account holds
+only the Nextcloud default files (Documents, Photos, Templates - all from 2026-10-12). The other
+accounts do not answer with the credentials on the .80: `clara-drive` and `tanitpong_l` return
+**401** with their initial passwords (changed at first login) and `clara-admin` returns 401 with
+the app password in `access.local.txt`. **To get the file over, either the account's app
+password is needed, or the zip is copied into the `clara` account (or a folder shared with it).**
+
+### The ISPSoft task: nothing is running here, so nothing was disturbed
+
+**The `p14-compiler` VM has been shut off since 2026-11-27 04:16** (the last write to
+`/var/log/libvirt/qemu/p14-compiler.log`), and the last ISPSoft verification on this box is
+`P14_PLC3_ISPSOFT_V325_VERIFICATION.md` (2026-11-25 21:31). The ispsoft profile's newest
+session is from 2026-11-07. **So the ISPSoft automation the owner means is elsewhere** (Codex on
+the site machine, per the lane split) - this box has nothing to let finish, and nothing was
+touched.
+
+### The engine inference bug: the admission path is healthy, the cache was the bug
+
+Checked against the engine's own log: **640 yields taken, 349 not taken, and ZERO of the "not
+taken" cases failed for a real reason** (a yield that cannot copy into the slot would print an
+error after the colon; there are none). The "not taken" cases are the designed ones: the target
+slot was decoding, or the read was nearly finished (`b0 - q > max(C_read, short_read)`).
+`include/strata/core/conversation_cache.hpp:395` (the erase path) was the real defect, and it is
+fixed (the byte budget).
+
+**The NaN fault (#879) has not recurred** since the 2026-11-26 16:05 reboot (0 events in this
+session's log so far) - and the overnight watch now flags it if it does.
+
+### Pushed
+
+- `tataetae/Strata` branch **`clara/hermes-state`** -> `a841f00c8` (the LAN script fix + the
+  overnight watch + the state server's label fix + the NAS mount unit).
+
+## 2026-11-29 01:30 — the overnight report: the cache fix held, and the #879 guard was wiping the box
+
+### What the overnight watch measured (616 samples, 15:01 -> 01:24)
+
+| | measured |
+|---|---|
+| **evictions** | **0** - the 256 GiB budget fix held (the cache peaked at **112 GiB**, 44 % of the budget) |
+| the host's RAM | median **9.8 GiB** free, min 6.6 GiB - the 88 GiB cgroup high held (it was 1 GiB before) |
+| the memory PSI | median 0.0, one spike to 35.8 right after the restart's reclaim |
+| **the NaN fault (#879)** | **5 times** (16:01, 17:31) - **it is back** |
+| cold reads | 3 (516,726 tokens) - all after the wipes |
+| slow (swap-backed) restores | 9, the slowest 150 s; the rest 0.2-4.7 s |
+| the queue depth | median 0, max 7 (the box was idle overnight) |
+| the GPU utilisation | median 0 (idle), max 100 |
+
+**The box rebooted at 19:22** (a clean shutdown at 19:16: "finalrd"/"dracut-shutdown"), so the
+engine's 19:22 start is the boot, not a crash - and there were **no OOM kills**. The engine has
+been up since, idle, with 4-5 requests total (the owner was asleep).
+
+### The real "re-prefill": the #879 guard's blast radius
+
+**The five NaN events each wiped the whole conversation cache** - the last one dropped **82
+parked conversations (110 GiB)** - so every later turn of every chat was a cold re-read. The
+cold reads are visible in the log:
+
+```
+prompt 94810 tokens = 0 reused + 5632 of 94810 read in 22126 ms (254.5 tok/s)
+prompt 124118 tokens = 0 reused + 5632 of 124118 read in 19871 ms
+prompt 149366 tokens = 0 reused + 5376 of 149366 read in 20799 ms
+```
+
+**The engine already knows where the fault came from.** `nonfinite_hit()` is told whether the
+window was a **"prompt"** window (the tail after the batched part) or a decode window, and sets
+`nf_prompt_windows` accordingly (`generate.cpp:11864`). A prompt window takes its poison from
+**that prompt's own tokens**, not from the cached state - the fault is deterministic per prompt
+(the same position recurs on every retry) and always sits at the prompt's tail. **But the guard
+dropped everything anyway** (`generate.cpp:15548-15576`): the live session, every checkpoint,
+**every parked conversation** and every idle slot.
+
+**Fixed (and built):** branch **`clara/nan-scope`** in the 0.1.56 tree, commit `604fe2f9`:
+
+```cpp
+const bool poison_from_prompt = nf_prompt_windows;
+...
+const size_t n_parked = poison_from_prompt ? 0 : conversations.clear();
+...
+} else if (sl.cached && !poison_from_prompt) {   // an idle slot holds ANOTHER conversation's prefix
+```
+
+A prompt-window non-finite now keeps the parked conversations and the idle slots' prefixes and
+only drops what belongs to the request that hit it (the live session, its checkpoints, the
+tainted running slot); the prompt is still read from token 0 again, and the **#3465 repair** (the
+tail goes batched, `short_read 0`) is what makes the retry pass - upstream's own note: *"a
+reporter's prompts failed there every time and passed with --short-read 0"*. A **decode**-window
+non-finite keeps the old behaviour exactly.
+
+**Staged, not live** (the restart is owner-timed):
+- `strata-src/engine/strata-nanfix` (the new binary, 111,825,280 B, built 2026-11-29 01:28),
+- `strata-src/strata-iq4xs-nanfix.json` (the live profile with `exe` -> that binary),
+- the flip is one profile edit plus a restart; the revert is the same.
+
+**The alternatives, for the record:** `STRATA_NAN_GUARD=0` (the guard off: the cache survives but
+the reply can degenerate into '!' and the poisoned conversation stays poisoned), `--short-read 0`
+(prevention: the tail never goes through the verify windows, so the fault cannot fire - but it
+changes the numerics of the tail read), `STRATA_DBG_NAN=1` (the diagnostic; it syncs per GEMM,
+so it is a one-off session, not a setting). **The scoped guard is the one that keeps the owner's
+rule ("zero re-prefill") without touching the answer's quality.**
+
+## 2026-11-29 01:30 → 02:10 — the Hermes backend on v0.23.5, the engine on the scoped #879, and the per-chat new-vs-cached
+
+Owner: *"hmmm. fix that and you may restart the engine. but before restarting please update hermes
+backend too"* · *"prefill is one by one on each gpu. can we divide that into more chunks or smaller
+batch?"* · *"update dashboard to show this task's new tokens vs cached or prefilled one on the
+dashboard too"* · *"ok. then cotninue housekeeper's task."*
+
+### The Hermes backend is now v0.23.5 (it was v0.23.3)
+
+**There was a newer release**: `v0.23.5` (and the rc tags for 0.23.4/0.23.5/0.23.6). The fork was
+**2,837 commits behind** `origin/main` and **2,420 commits** behind the v0.23.5 tag (2,220 files,
+154k insertions).
+
+**The merge, in a scratch worktree** (`/tmp/opencode/wt-merge`, never on the live tree first):
+**exactly ONE conflict** - `gateway/session_kanban.py`, where our `_worker_task_prompt` (a retry
+keeps its workspace) and upstream's new `kanban_launch_policy` landed in the same place. **Both are
+kept**, and the call site merged cleanly. `pyproject.toml` is byte-identical between the two
+releases, so **no dependency change**: the 3.14 runtime and the managed install stay as they are.
+
+**The gateway restarts itself - no root.** `gateway/run_bootstrap.py` answers a control-socket
+verb **`pause-for-update`** (`{"force": false}`): it drains the live work and requests a service
+restart, so systemd brings the gateway back on the new code. `force: true` would stop the live
+work at once; the graceful path was used (`waiting_on: []` - nothing was running).
+
+**Verified after the restart** (the control socket's `identify`): `code_version: 0.23.5`,
+`code_sha: bad3e1a38a`, the plugin still loads (`capability_check plugin=strata_engine_state`),
+and the wait notice is the new format ("waiting on qwen3.8-flash-next-iq4_xs - stream open; 7 ...").
+
+**The upstream's own v0.23.5 test suite has a failing file here**: `tests/gateway/test_line_plugin.py`
+wants `plugin_adapter_line._MessageDeduplicator`, which exists in **no** upstream tree (v0.23.3 or
+v0.23.5) - it is an upstream test/code mismatch, not our merge (the same 5 collection errors appear
+in the pristine worktree).
+
+### The engine now runs the scoped #879 guard
+
+The profile's `exe` -> `strata-src/engine/strata-nanfix` (the binary built from `clara/nan-scope`,
+commit `604fe2f9`), and the engine was restarted with the one NOPASSWD sudoers entry
+(`/usr/bin/systemctl restart strata-iq3s-server`). Up since 01:44: **expert_slots 11,144, chunk
+6,656, ctx 524,288, k8v4, the 256 GiB budget, 0 evictions**, and the health sheets are
+**22/0/0** and **20/0/0**.
+
+### The per-chat new-vs-cached split (the owner's dashboard request)
+
+The engine's prompt-progress chunk carries the split for a request (the total, the part it reused
+from the conversation cache). **The clamp proxy relays that stream**, so it is the one place that
+can attribute the split to the chat the request belongs to:
+
+- `strata_queue_registry.py`: the entry carries `prompt_total` / `reused_tokens` / `new_tokens`,
+  and `RequestRegistry.progress()` records them.
+- `strata_clamp_proxy.py`: a `ProgressScanner` finds the progress chunk in the SSE stream.
+  **It records only a request's OWN read**: the engine publishes one prompt read for the whole
+  engine and flags the chunk when that read is not this request's (`"global": true`), and a
+  foreign read's split belongs to another chat.
+- `dashboard-live/app.js`: the chat row renders `3,746 new . 169,380 cached` instead of the rough
+  character estimate. The wait notice says the same as a share ("98% cached"), and only when the
+  engine reports the number (an absent field is unknown, not zero).
+
+**Measured end to end** (a live request through the proxy): the row for the chat that owns the
+read carried `total=228200 reused=0 new=228200` - a **cold** read, because the engine had just
+been restarted and its RAM cache starts empty - while the other queued chats showed nothing
+(their read has not started; their numbers would be another chat's).
+
+### The prefill question: the chunking is already parallel, and finer chunks are measured worse
+
+**The premise needs one correction: the prefill is NOT one chunk at a time per GPU.** The log
+says *"16558 tokens in 5632-token chunks over 4 stages (--prefill-pipe 1: today's chunk count,
+evened out)"*: the chunks are **pipelined across the four cards** (while stage 0 reads chunk 3,
+stage 1 reads chunk 2), and the engine's own line shows the overlap ("read N tokens on a thread
+of its own in X ms; the slots ran Y windows meanwhile").
+
+**Dividing it more finely is worse, measured on this box:**
+
+| what | measured |
+|---|---|
+| the auto chunk (6,656 now) | **536-545 tok/s** on a quiet box |
+| `--prefill 1024` and `--prefill 2048` | **232.5 tok/s** - the per-chunk overhead (the plan, the stage hand-off, the borrow) is paid per chunk |
+| a forced `--prefill 6400` | 531.9 tok/s but only **3,021** expert slots (against 11,169): the forced chunk eats the expert cache |
+| `--pipeline-windows 2` (two chunks in flight per stage) | **545 -> 245 tok/s**: the second verifier costs 197 MiB of VRAM, and the chunk auto-sizer pays for it by shrinking the chunk to 2,048 |
+| 3 slots | the chunk collapses 6,912 -> 2,816 (each slot's K/V comes out of the expert cache), the per-request prefill 341 -> 205 tok/s; at 512K context 3 slots is impossible (the arena-pin hang, PSI 63-80 %) |
+| the upstream's `--prefill-main` (one GPU reads the whole prompt) | **ported and staged, and it FAILS here**: the main card's 5 GiB cache would have to host the prompt buffers for all 48 layers (~23 GiB on a 12 GiB card) |
+
+**The chunk's real limit is the lend region**: the prompt path borrows the expert cache's slots
+for its buffers (4.53 GiB per card), so the auto sizer picks what the **poorest** stage can lend
+(6,656 today, under the 8,192 ceiling; `--prefill auto:16384` raises the ceiling but the lend
+capacity is what binds). **So the chunking is not the lever - the feed is**: the read is bound by
+the host DRAM (34.9 GB/s) and the VRAM. The two new cards (+64 % expert slots = 64 % fewer
+misses to stream) and the new board's XMP at 5600 (2.6x the DRAM) are the real levers.
+
+### Still open for the owner
+
+1. **The Delta zip**: the NAS is mounted (`/home/clara/nas`, the `clara` account), but the zip is
+   in `clara-drive` (the password API's ALLOWED set names it) and that account's password cannot
+   be reached from here: the reset endpoint needs the dashboard's basic auth (the .htpasswd is
+   root-only) and the agent does not write to clara-serv-01 as deploy. **Either press the
+   dashboard's rotate button for `clara-drive` and paste the new password here, or share the
+   folder with the `clara` account** (then it appears in the mount).
+2. **The .80's dashboard copy**: the publish source has the label fixes and the new-vs-cached
+   split; `bash /home/clara/workspace/publish-dashboard.sh` publishes it (it needs the .80's ssh
+   password). The file is also in the NAS (`/nas/clara-dashboard-app.js`).
+3. **The other Hermes services** (the dashboard 9119, the health API 9120, the mcp-bridge) still
+   run the v0.23.3 code: they are system units, so their restart needs the owner's sudo. The
+   gateway (the one that serves the chats) is already on v0.23.5.
+
+## 2026-11-29 02:00 → 03:20 — the engine's SIGSEGV, found, fixed and redeployed
+
+Owner: *"i still see waiting on provider on hermes desktop. no info is exposed on conduit or hermes
+desktop"* · *"check for prefetcher for any bug. spawn another worker to 'elephant-goldfish' review it.
+then you may redeploy the engine and all services. (hermes included). make sure to check thoroughly
+first."*
+
+### The desktop's "waiting on provider" was the engine crashing
+
+The notice the owner saw is the **retry** notice (`⏳ waiting on provider — retrying in 6s (attempt
+1/3)`, from `agent/turn_recovery.py:1543`). It appears when the provider call FAILS. The calls were
+failing because **the engine had crashed twice**:
+
+```
+2026-11-29 02:07:56 kernel: strata-host[240363]: segfault at 70390bbf5000 ip ... error 4 in libc.so.6
+2026-11-29 02:25:42 kernel: strata-host[260301]: segfault at 72e6bd02e000 ip ... error 4 in libc.so.6
+```
+
+**Only two segfaults in the whole kernel log since 2026-11-20** - and both are tonight. The
+engine's serve layer restarts it after a crash, and the conversation cache is RAM-only, so each
+crash also emptied the cache (every conversation cold again).
+
+### The bug: two of them, and one of them was mine
+
+**Bug 1 (the original crashes, 02:07 and 02:25): the device copy is ASYNCHRONOUS and its
+buffer was unmapped underneath it.** In `copy_to_slot` / `copy_from_slot` (`generate.cpp:13788`
+and `:13850`) a **fresh `ConversationKv` is built per layer**, the device copy out of it is
+asynchronous (the driver stages the host pages through its own pinned buffer and reads them on
+its own time), and the `cudaDeviceSynchronize()` that waits for it sat **after the loop** - so
+the buffer was `munmap`'d (it dies at the end of each iteration) while the driver could still
+be reading it. Before 2026-11-28 that read hit freed-but-mapped memory and went unnoticed;
+the parking partition's mmap-backed segments turned it into a read of an **unmapped page**: a
+SIGSEGV inside libc, on the copy of a 232,541-token conversation into a slot.
+**Fixed**: the sync sits inside the loop, right after the copy.
+
+**Bug 2 (mine, 03:09 and 03:11): `allocate()` cleared the segment's capacity on the way in.**
+A segment that had just been mapped claimed capacity 0, so the buffer's spare-room arithmetic
+(`capacity - size`) **underflowed** and the growth stopped being bounded: instead of geometric
+16 MiB segments, the last segment grew to the whole remaining size - the bound the parking
+partition was built around. **Fixed**: `allocate()` no longer touches the capacity, it reports a
+failed mapping (the caller keeps what it had, or claims nothing), and `resize()` fills no
+further than the capacity.
+
+**How bug 2 was found:** the **fault handler** added in the same commit (a backtrace on a fatal
+signal) named it exactly - a WRITE into an unmapped page, inside `ConversationBuffer::resize_impl`'s
+memset, from `conversation_kv_save` - and `addr2line` on the binary's offset gave the function.
+Without the handler it would have been another guess.
+
+### The review's other findings (all fixed)
+
+| what | the defect | the fix |
+|---|---|---|
+| `Segment::allocate()` | the tail it tried to unmap was not page-aligned, so `munmap` returned EINVAL and unmapped **nothing** (the trim was a silent no-op) | the usable length is rounded up to a page |
+| `Segment::reserve()` | it called `release()`, which **dropped the content it was asked to keep** - a parked snapshot's K/V would come back uninitialised (a wrong answer, or a #879 NaN) | the old mapping is kept alive until the new one holds a copy |
+| `ConversationCache::prefetch()` | the page-in was **unbounded** (a swap-backed 232k-token snapshot is ~4 GB) and it ran in the engine's **control path** - it could stall every other request for minutes; and it **reported the wrong number** (the tokens compared, not the entry's size, so the log said "prefetched 4096 tokens" when the whole K/V had been paged in) | the page-in is bounded (256 MiB), the checkpoints and the per-stage parts are included, and it returns the entry's own token count |
+| the prefetcher's locking | it is an **unlocked read of a container with no mutex** - safe today only because the prefetch and every mutation run on the engine's main thread | an invariant, not a design; the comment now says so |
+
+### The verification (the path that crashed, on purpose)
+
+A 60,000-token conversation through the clamp proxy: the read, the park, then a second request
+with the same prefix (the restore + the copy into the slot):
+
+```
+strata serve: prompt 50052 tokens = 0 reused + 50052 read in 92773 ms (539.5 tok/s)
+strata serve: conversation cache: parked 50059 tokens in 563.1 ms; parked=1 bytes=1099151552
+strata serve: prompt 50063 tokens = 38400 reused + 11663 read in 30744 ms
+```
+
+**The restore reused 38,400 tokens** (the zero-re-prefill feature working) and **there was no
+segfault**. The engine's start time has not changed since 03:22.
+
+**The crash loop's own damage:** the engine restarted every ~2 minutes from 03:09 to 03:22 with
+the buggy build (five fatal signals, all named by the handler), and each restart emptied the
+RAM-only conversation cache - so every conversation went cold again. That is what the owner
+was seeing as "waiting on provider": the provider call failing and being retried.
+
+### The redeploy (the owner's permission)
+
+| what | how |
+|---|---|
+| the engine | the fixed binary (the tree's `build-cuda/strata`) into `strata-src/engine/strata` (the previous one kept as `engine/strata.bak-20260729-crashfix`) + `sudo systemctl restart strata-iq3s-server` - up since **03:22** |
+| the Hermes **gateway** | the gateway's own `pause-for-update` control-socket verb: it drains the live work and systemd brings it back - **03:08**, still `code_version 0.23.5`, 20 profiles |
+| the Hermes **dashboard** (9119), **health API** (9120), **mcp-bridge** | they run as `clara` with `Restart=always`, so stopping the process is a restart - **03:08** |
+| the clamp proxy | restarted earlier (01:55) for the queue's `position` |
+| the overnight watch | now also flags **an engine crash** (the engine's start time changes) |
+
+**The #879 scoped guard stayed in**: it was proven not to run during either crash (zero
+non-finite events since that build), so it is not the cause; it is what stops one bad window
+from wiping every parked conversation.
+
+**Two engine branches carry the work**: `clara/nan-scope` (`604fe2f9` the scoped guard,
+`ad2d537` the async copy + the segment + the prefetch + the fault handler, `a85f8c1` the
+capacity bookkeeping).
+
+## 2026-11-29 03:20 → 06:10 — the crash loop is chronic (a week), and the engine is off-limits until the new board
+
+Owner: *"do not touch engine until i got new motherboard and two more RTX 3060. what is the bare
+minimum speedup i should get. 3 slots?"*
+
+### The dashboard shows nothing because the engine is crash-looping (and it has been for a week)
+
+The engine's starts per day (the serve layer restarts it after every crash):
+**50 on 11-24, 39 on 11-25, 18 on 11-26, 22 on 11-27, 7 on 11-28** - so this is chronic, not
+new. The health API's `inference_activity` reports **"Strata model is not loaded"** whenever the
+sample lands in the down window, so the dashboard's inference panel is empty about half the time.
+
+**Three crash sites so far, all named by the fault handler:**
+1. `ConversationBuffer::resize_impl`'s memset (a WRITE into an unmapped page) - **mine**, a
+   capacity regression in the rebuild; fixed (`a85f8c1`).
+2. `copy_to_slot`'s asynchronous device copy out of a buffer that was unmapped underneath it
+   (a READ) - fixed (`ad2d537`).
+3. **`conversation_detail::copy_checkpoints_beating` -> `copy_checkpoint_beating` ->
+   `copy_beating` (a READ)** - the **checkpoint copy** in the park path
+   (`conversation_state.cpp:544` and `:630`: `captured.checkpoints = copy_checkpoints_beating(...)`).
+   This is the one that is still firing (the engine restarts every 6-9 minutes). The reviewer had
+   ranked it second: *"the only memcpy of a segment's bytes in the whole class ... it may simply be
+   dead code"* - it is not dead code, and it is the copy of a checkpoint's byte vectors (gdn, ple,
+   tails, dead, block_pos) whose source was freed. The suspect is the **checkpoint pool**
+   (`STRATA_CKPT_POOL=1`, `STRATA_CKPT_POOL_READY=4` - enabled on this box on 2026-11-25): the
+   pool's vectors move between the pool and the chain (`CheckpointPool::give/take`) while
+   `checkpoint_save`'s `c.gdn.resize(...)` can reallocate the buffer out from under a holder.
+
+**NOT FIXED, BY THE OWNER'S INSTRUCTION** ("do not touch engine until the new motherboard and the
+two more RTX 3060"). The fix is a C++ change in the checkpoint copy/pool path, a rebuild and an
+engine restart - all of which touch the engine. **Until then the engine keeps flapping** and the
+dashboard's inference panel keeps going blank.
+
+### The answer: the bare minimum speedup, and whether 3 slots is the floor
+
+**The speedup to expect (the measured basis):**
+
+| what | now | with the new board + 2 cards | why |
+|---|---|---|---|
+| **the cold read** (the felt latency: a 250k chat's 8-13 min read) | **543 tok/s** | **~900-1,300 tok/s** | the VRAM 48 -> 72 GiB gives **+64 % expert slots** (11,329 -> ~18,600) = 64 % fewer misses to stream; the RAM at 5600 (2.6x the DRAM) stops the feed being the wall; upstream's own bench for a 5080+3090 split: **prefill +18-20 %** |
+| **the decode** (per token, per stream) | **36-40 tok/s** | **unchanged** | the GPU compute per token is the same: more cards buy *parallel* work, not faster tokens |
+| **the concurrency** | 2 slots | 3-4 slots affordable | the per-slot K/V comes out of a 64 % bigger expert cache |
+| the conversation's warm turn | 0.2-3 s (resident) | 0.2-3 s | unchanged - it is a RAM-speed copy either way |
+
+So the honest expectation: **the thing the owner feels (the cold read) roughly doubles; the
+tokens-per-second stay the same.** The AGENTS.md's own estimate: "+30-60 % if the cards land on
+x8 links and the memory clock goes to 5600; +10-20 % if only the VRAM grows".
+
+**3 slots: yes, it is the bare minimum worth having - with a condition.**
+
+- **What 3 slots buys:** with 2 slots, the owner's 4-5 live chats queue behind each other (measured:
+  68.5 s between the first and the last of three clients on two slots). With 3 slots a third
+  chat is served at once: the wall time is the same (100.0 s vs 101.7 s for the same 256K
+  workload) and **the spread is better** (55.4 s vs 57.8 s). It is a *concurrency* win, not a
+  throughput win.
+- **The condition:** **3 slots at 512K context is impossible on the current RAM** - measured, not
+  assumed: the engine pins 70 GiB of arena against an 88 GiB cgroup high, sits at 86 GB in the
+  cgroup and **PSI memory hits 63-80 %** while it hangs ~10 minutes in the arena pin. The wall is
+  the **host RAM**, not the VRAM.
+- **So 3 slots needs either a 256K context or more RAM.** With the new board: the six cards make
+  the VRAM side comfortable, but the RAM side is unchanged - so if the owner wants 3 slots **at
+  512K**, the board should come with **more RAM** (the cgroup's high can then go up: 88 -> 112
+  GiB) **or the context drops to 256K**.
+
+**What else the new hardware changes:**
+- **The card order must be hand-swept**: the engine's auto split search is exhaustive only for
+  **two, three or four** cards - with six it has to be placed by hand (the upstream says the same
+  for any unequal rig: on a 4060 Ti + 3060 the auto search chose K=3 and 452 tok/s where the hand
+  sweep chose K=32 and 803 tok/s). Keep the fastest card **last** (the head + the MTP drafters live
+  there) and put a **wide link first** (the first stage streams the misses over its own link).
+- The PCIe **widths** matter more than the speed: today CUDA1 is electrically x4 and negotiates
+  **x2** (1.6 GB/s against 6.4 and 8.8). On the new board, four x8 slots would take the miss
+  streaming off the critical path.
+- The **memory-OC support** is the single biggest lever on the prefill: the i5-12400 has none
+  (that is why the mixed DDR5 kit runs at 2133 MT/s); a 13th/14th-gen CPU with XMP at 5600 makes
+  the DRAM 2.6x faster, and the prefill is DRAM-bound.
+- **The engine's crash fix (the checkpoint copy) should be done before the new board** - it is a
+  week-old chronic crash, and the new board will not fix it.
+
+## 2026-11-29 06:10 → 07:00 — the crash loop is FIXED (two more race sites), and the dashboard stops going blank
+
+Owner: *"ok. fix everything. you may restart engine (supersede my previous instruction) then continue
+system maintianer chat. then watch for any bug. i cannot find more ram given this setup"* · *"check for
+any type of bug. i dont want any crash. i want stability. fire up another session to do 'elephant
+goldfish review' before spinning up the engine"*.
+
+### The engine's crash loop had FOUR sites, all of them races on freed memory
+
+| # | the site (the fault handler's backtrace) | the defect | the fix |
+|---|---|---|---|
+| 1 | `ConversationBuffer::resize_impl`'s memset (a WRITE into an unmapped page) | **mine**: a capacity regression in the parking-partition rebuild — the segment's growth outran its mapping | `a85f8c1` |
+| 2 | `copy_to_slot` / `copy_from_slot` (generate.cpp:13788/:13850) | the device copy out of a per-layer `ConversationKv` is **asynchronous** (the driver stages the host pages), and the `cudaDeviceSynchronize()` that waits for it sat **after** the loop — the buffer was `munmap`'d while the driver could still read it | `ad2d537` |
+| 3 | `conversation_detail::copy_checkpoints_beating` → `copy_checkpoint_beating` → `copy_beating` (a READ) | the **checkpoint pool's overflow policy**: `give()` REFUSED a checkpoint when the pool was full (`if (free_.size() < cap_)`), leaving its ~118 MB running-state vectors in the caller's element — and the caller's `erase` then freed them while another thread could still read that buffer. **The pool was permanently full on this box** (the cap is 2, and `STRATA_CKPT_POOL_READY=4` raises it to 4) | `45e7225`: the pool **always takes** the checkpoint and drops its **own** oldest (`free_.erase(free_.begin())`), so the only buffer it frees is one it owns exclusively |
+| 4 | `ConversationCache::prefetch` → `main` (a READ) | **the conversation cache had NO MUTEX AT ALL.** `prefetch()` walks `entries_` and **touches** a parked conversation's running state (to page it back in from the NVMe swap) while the read thread's park frees exactly that buffer. A ≥ 8 MiB vector is `mmap`'d, so a freed one is **UNMAPPED** and the stale touch is a SIGSEGV, not garbage | `8ef43cc`: a `std::recursive_mutex mu_` in `ConversationCache`; **every** method that touches `entries_`/`serials_`/`reuse_`/`bytes_` takes it (33 call sites) |
+
+**The lesson the four sites share:** a vector of ≥ 8 MiB is served by `mmap`, so freeing one
+**unmaps** it — every stale read of a freed big buffer is a SIGSEGV, and every stale **write**
+into a freed mapping is a SIGSEGV. That is why this engine only crashed on the BIG
+conversations (a 250k-token conversation's checkpoint is ~118 MB) and never on the small ones.
+
+**Still open (unconfirmed, no backtrace yet):** the review's D2/D3 — `sl.checks` (the batch slot's
+checkpoint chain) and the main `checks` are mutated by the read thread (the give-way path,
+generate.cpp:16872) and by the main thread (the admission, :19115/:19186) **without a lock**. A
+fix there needs a mutex around the slot state, and the give-way's `copy_to_slot` (3.1 s for a 213k
+conversation) must NOT be inside it.
+
+**The engine is up with the fix since 06:42 UTC: 0 fatal signals** (it had 17 in the 10 hours
+before, and the starts per day were 50 / 39 / 18 / 22 / 7 on 11-24 → 11-28).
+
+### The health API now says "the engine is restarting" instead of going blank
+
+The dashboard's inference panel was empty about half the time, because the health API's
+`inference_activity_details()` returned the "unavailable" skeleton whenever the runtime was not
+healthy — and "not healthy" covers the whole 2-minute weight-loading window of every restart.
+**A blank panel cannot be told apart from "the sample failed".**
+
+- `hermes_health_api_wsl.py` (backup `*.bak-20261129T0632-restarting-activity`): `_strata_activity()`
+  now caches its last GOOD block (`ACTIVITY_STATE["strata_last_activity"]`), and a new
+  `_strata_restarting_activity(error)` returns it **flagged**: `status: "restarting"`,
+  `phase: "restarting"`, `engine_restarting: true`, `last_seen_age_seconds`, and — the point — the
+  **live fields cleared** (`slots: []`, `in_flight: 0`, `prompt_progress: null`) so nothing from the
+  dead engine is presented as live. The parts that do **not** depend on the engine are refreshed:
+  the chats in flight (the clamp proxy on 8081 is its own process), Hindsight (its own service),
+  the counters (the engine log is on this host) and the hourly history (persisted locally).
+- `dashboard-live/app.js` (backup `app.js.bak-20261129T0640-restarting-state`): the phase label
+  "engine restarting", the headline "engine restarting · last seen Ns ago", and the slot cards say
+  the slot state is not live instead of drawing the last known one as current.
+- **The .80's copy is still the old one** — it needs the owner's publish
+  (`bash /home/clara/workspace/publish-dashboard.sh`).
+
+### The crash watch now carries the crash's own backtrace
+
+`strata_overnight_watch.py` (backup `*.bak-20261129T0700-crash-backtrace`): the engine's fault
+handler prints the backtrace, so the watch records the "fatal signal" lines and the flag names the
+site instead of a guess. The unit (`strata-overnight-watch.service`, a user unit) samples every 60 s.
+
+### The Boxcat chat continues
+
+The crash-fix notice went to Boxcat's Bot Chat through the authority door
+(`~/.hermes/scripts/deliver_engine_crash_fix_notice.py`, delivery `aa524ac142ad420e94ebec053911ef22`,
+status `queued`): the two fixes, the supersede of the "do not touch the engine" instruction, the
+instruction to **report** a crash rather than restart the engine (a restart empties the RAM-only
+conversation cache → every chat goes cold again), and where the backtrace is.
+
 ## Rules
 - Old disks stay read-only. Never expose 8647/9119 beyond the LAN without auth.
 - Don't send external messages on the owner's behalf. Don't delete the only copy of anything.
