@@ -176,10 +176,29 @@ def windows_commit_details() -> dict[str, Any]:
     }
 
 
-def request_status(url: str) -> tuple[int, float, str | None]:
+def gateway_api_key() -> str:
+    """The gateway's own API key (API_SERVER_KEY), so the probe is not a rejected one.
+
+    The gateway logs a WARNING for every request whose bearer token does not match, so an
+    unauthenticated probe of /v1/models wrote one warning a minute into the gateway's log -
+    and the gateway's log is what the error sheet reads.  The key is in Hermes' own .env.
+    """
+    try:
+        for line in (Path.home() / ".hermes" / ".env").read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("API_SERVER_KEY="):
+                value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if len(value) >= 16:
+                    return value
+    except (OSError, UnicodeError):
+        pass
+    return ""
+
+
+def request_status(url: str, headers: dict[str, str] | None = None) -> tuple[int, float, str | None]:
     started = time.monotonic()
     try:
-        request = Request(url, headers={"User-Agent": "HermesHealthApi/1.0"})
+        request = Request(url, headers={"User-Agent": "HermesHealthApi/1.0", **(headers or {})})
         with urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             status = int(response.status)
         return status, round((time.monotonic() - started) * 1000, 1), None
@@ -2645,7 +2664,12 @@ def build_snapshot() -> dict[str, Any]:
     alerts: list[str] = []
 
     for name, definition in SERVICES.items():
-        status_code, latency_ms, error = request_status(definition["url"])
+        probe_headers = None
+        if name == "hermes_gateway":
+            key = gateway_api_key()
+            if key:
+                probe_headers = {"Authorization": "Bearer " + key}
+        status_code, latency_ms, error = request_status(definition["url"], probe_headers)
         healthy = status_code in definition["expected"]
         result: dict[str, Any] = {
             "status": "healthy" if healthy else "unhealthy",

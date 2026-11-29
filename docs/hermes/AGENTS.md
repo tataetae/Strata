@@ -4464,6 +4464,26 @@ healthy — and "not healthy" covers the whole 2-minute weight-loading window of
 handler prints the backtrace, so the watch records the "fatal signal" lines and the flag names the
 site instead of a guess. The unit (`strata-overnight-watch.service`, a user unit) samples every 60 s.
 
+### The crash path was re-driven on purpose, and it holds
+
+`/tmp/opencode/race_path_test.py` — the exact race: request **A** reads a 60 000-token prompt and
+parks it (the read thread), while **B/C/D** send the SAME prefix so they queue and their `PRE`
+control lines make the engine prefetch the parked conversation (the control thread) — which is the
+pair that crashed. The old `crash_path_test.py` drives the park → restore → copy-into-slot path.
+
+**The result: A 226.5 s, B 252.1 s, C 282.7 s, D 345.5 s, all four OK, 5 conversations parked
+(5 349 MiB), 0 evictions, 0 fatal signals** (it was 17 before the restart), the engine up 14 m 34 s
+with 0 restarts.
+
+### One more piece of log noise, fixed
+
+The gateway logged a WARNING for every request whose bearer token did not match, and the health
+API's once-a-minute probe of the gateway's `/v1/models` sent **no** token → **1 440 warnings a
+day** in the gateway's log, which is what the error sheet reads. The health API now sends the
+gateway's own key (`API_SERVER_KEY` from `~/.hermes/.env`, read by the new `gateway_api_key()`),
+the probe answers 200, and the count since the fix is **0**. The gateway's auth was NOT changed
+(the laser machine's agent talks to `:8647` without a key).
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door
