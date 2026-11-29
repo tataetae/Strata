@@ -4650,6 +4650,61 @@ the serve layer applies the profile's env to the engine), two more crashes came 
 **which mapping the fault address was in**, next to the backtrace. Every crash above was named
 by that line, not by a guess.
 
+### The session switch: what it costs, and the fix (measured)
+
+**The measured cost of switching (the engine's log, 2026-11-29):**
+
+```
+prompt 108889 tokens = 108888 reused + 1 read in        5 ms   <- WARM
+prompt  52177 tokens =      0 reused + 52177 read in 119671 ms   <- COLD: 2 minutes
+prompt  90183 tokens =      0 reused + 90183 read in 177100 ms   <- COLD: 3 minutes
+prompt  58681 tokens =      0 reused + 58681 read in 155270 ms   <- COLD: 2.6 minutes
+```
+
+**The database is not the cause** (the session's message rows count in 0.002 s, the display rows
+in 0.047 s, the FTS search in 0.008 s). **The engine is**: a conversation whose parked copy is not
+in the engine's RAM is a **cold read of the whole history**.
+
+**Three causes, and each has a fix:**
+
+| the cause | the fix |
+|---|---|
+| the engine restarts (the crash loop) → the RAM-only cache is empty → every conversation is cold | **the crash fixes** (above) — the engine stays up, so the cache survives |
+| the parked copy was paged out to the NVMe swap → the restore pays a 10–40 s page-in | **the prefetch** (the page-in overlaps the wait) — and now the **warm on a session open** (below) |
+| the conversation was never parked (the first turn after a restart) | nothing to do — the history has to be computed once |
+
+### The warm on a session open (the new path)
+
+**The serve layer** (`strata-src/serve/server.py`) has a new endpoint:
+
+```
+POST /v1/prefetch  {"messages": [the head], "tools": [...], "reasoning_effort": ...}
+→ renders and tokenizes the head exactly as a request would (the same system message, the same
+  tools, the same effort) → sends the PRE control line → the engine prefetches that parked
+  conversation's pages → {"ok": true, "tokens": N}
+```
+
+**The clamp proxy** (`:8081`) holds **each conversation's head** (its system message, its tools
+and its first user message — captured from the real request bodies it already sees) and has a
+new endpoint:
+
+```
+POST /warm  {"session_id": "..."}  →  replays that head to the engine's /v1/prefetch
+```
+
+**The gateway** (`gateway/platforms/api_server.py`) calls it when the desktop opens a
+conversation (`GET /api/sessions/{id}/messages` — the desktop's `getSessionMessages`): the page-in
+then happens **while the user reads**, and the next turn is a RAM-speed copy instead of a 2–3
+minute cold read.
+
+**Verified end to end:** `POST /warm {"session_id": "20261112_063356_489e14"}` →
+`{"ok": true, "tokens": 17514}` (the head rendered and tokenized) → the engine's prefetch line.
+
+**The limits, honestly:** a conversation that has made no request since the proxy started has no
+captured head, so it cannot be warmed (the answer is "no head captured for this conversation
+yet"); and a conversation that was never parked has nothing to warm — the first turn after an
+engine restart is always a cold read.
+
 ### The Boxcat chat continues
 
 The crash-fix notice went to Boxcat's Bot Chat through the authority door

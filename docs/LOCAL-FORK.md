@@ -53,7 +53,10 @@ Each row: the commit, what it does, the measured effect, and **what breaks witho
 | `1e07a80` | **the checkpoint pool's refill future is owned by ONE thread at a time** (`pool_refill_mu`) | the main thread's park and the **read thread's** park (the BYIELD gives way to a waiting request and parks from the read thread) both **assigned** the same `std::future` — and assigning a future **destroys** the old shared state, so the state was destroyed twice and the waiter inside it faulted in the futex wake | **SIGSEGV** in a mutex unlock, in the read thread, right after a give-way |
 | `7efd440` | the prefetch touches **only mapped pages** (`range_is_mapped`, from `/proc/self/maps`) and touches them with a **plain read**, never with `madvise` | `madvise(MADV_POPULATE_READ)` **migrates** the page — and the CUDA driver may have it **pinned** for an in-flight copy, so the driver then writes into the old page | **SIGSEGV** inside `cuMemcpyAsync` (2026-11-29 08:04) |
 | `080f1d7` | the **checkpoint chain is locked** (`chain_mu`) and a **yielded slot is claimed** (`BSlot::claimed`) | the chain is written by the main thread (the checkpoint save's `push_back`, which can reallocate it) and read by the read thread (the give-way copies it into the slot); and the give-way left the slot **free** (`active` stays false), so the main thread could admit another request into it | a read of a freed (unmapped) chain buffer; two threads writing one slot's chain |
+| `cded68a` | the **park's chain copy** is under the chain's lock | the read thread erases a checkpoint when it is evicted (the eviction frees its ~118 MB — **unmapped**) while the main thread's park copies the chain | a copy of a freed checkpoint: a SIGSEGV |
+| `34124f6` | the **admission's chain read** (`best = &checks[i]`) and its copy (`c = *best`) are under the chain's lock | the pointer into the chain dangled when the read thread erased a checkpoint in between | a copy of a freed checkpoint: a SIGSEGV |
 | *(the fault handler)* | a **backtrace plus the operation and the mapping**: the handler prints what the engine was doing (`strata/core/crash_note.hpp`) and the mapping the fault address was in | it turned "a crash somewhere" into "the crash is in `cuMemcpyAsync` while the prefetch warmed the entry 0's K/V segment" | a crash is a guess without it |
+| *(the serve layer)* | **`POST /v1/prefetch`** — render + tokenize a conversation's head and send the PRE hint, so a conversation can be warmed **without a request** | it is what makes a **session switch** fast: the page-in happens while the user reads | the switch's next turn is a 2–3 minute cold read |
 | `2cabb64` + `6e373e0` + `be4b589` | the **PR #269 port** (`--prefill-main`: one GPU runs the whole prompt) + the PCIe-link ordering, gated on the flag so the decode's card order is untouched | upstream never merged it | **nothing — it is staged, not live** (§4) |
 
 **The shared lesson:** a vector of ≥ 8 MiB is served by `mmap`, so **freeing one unmaps it**.
@@ -64,6 +67,11 @@ checkpoint is ~118 MB) and never on the small ones.
 **And the second lesson:** *a kernel call that cannot fault can still break a DMA.* The
 CUDA driver pins the host pages of an in-flight copy; `madvise(MADV_POPULATE_READ)` migrates
 the page, the driver's reference goes stale, and the engine dies inside `cuMemcpyAsync`.
+
+**The give-way is OFF** (`STRATA_BATCH_YIELD_CHUNKS=0` in the live profile's `env` block): it was the
+trigger of every crash — the only path where the **read thread** writes into a batch slot while
+the **main thread** reads or writes the same slot. Its measured benefit was 2 give-ways per
+session (48 s in total) against a crash that empties the RAM-only conversation cache.
 
 **The proof that the loop is closed:** `/tmp/opencode/crashloop.sh` drives the exact crash
 path (a 60 000-token read that parks, while three requests with the same prefix queue and make
