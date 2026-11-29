@@ -15547,6 +15547,13 @@ int main(int argc, char** argv) {
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
                 nan_flush = false;
+                // #879 (scoped): the engine knows WHERE the non-finite came from.  A window that reads the PROMPT
+                // (the tail after the batched part) took its poison from that prompt's own tokens, not from the
+                // cached state: the other conversations' parked copies and the idle slots' prefixes are not
+                // implicated, and dropping them anyway turned ONE bad window into a cold re-read of EVERY
+                // conversation on the box (82 parked conversations, 110 GiB, and every later turn of every chat
+                // cold again).
+                const bool poison_from_prompt = nf_prompt_windows;
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
                     short_read_off_once = o.short_read > 0;
@@ -15555,7 +15562,8 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 checks.clear();
                 tail_ckpt_len = -1;
-                const size_t n_parked = conversations.clear();
+                // the parked conversations survive a prompt-window non-finite
+                const size_t n_parked = poison_from_prompt ? 0 : conversations.clear();
                 size_t n_slots = 0, n_running = 0;
                 for (BSlot& sl : bs)
                     if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
@@ -15568,7 +15576,8 @@ int main(int argc, char** argv) {
                                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                             sl.checks.clear();
                         }
-                    } else if (sl.cached) {
+                    } else if (sl.cached && !poison_from_prompt) {
+                        // an idle slot holds ANOTHER conversation's prefix: it survives a prompt-window non-finite
                         sl.cached = false;
                         sl.partial = false;
                         sl.checks.clear();
