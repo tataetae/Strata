@@ -2201,13 +2201,21 @@ public:
     bool on() const { return on_; }
     size_t cap() const { return cap_; }
     size_t held() { std::lock_guard<std::mutex> lk(mu_); return free_.size(); }
-    void give(ConvCheckpoint&& c) {
-        if (!on_ || c.gdn.empty()) return;
-        strata::core::conversation_checkpoint_join(c.gdn.data());
-        clear_marks(c);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (free_.size() < cap_) free_.push_back(std::move(c));
-    }
+      void give(ConvCheckpoint&& c) {
+          if (!on_ || c.gdn.empty()) return;
+          strata::core::conversation_checkpoint_join(c.gdn.data());
+          clear_marks(c);
+          std::lock_guard<std::mutex> lk(mu_);
+          // The checkpoint is ALWAYS taken.  Refusing it (the old "if (free_.size() < cap_)") left its
+          // ~118 MB running-state vectors in the caller's element, and the caller's erase then freed them
+          // - while another thread could still be reading that buffer (the engine reads a checkpoint's
+          // vectors on the read thread and on the last stage's own thread).  A >= 8 MiB vector is mmap'd,
+          // so a freed one is UNMAPPED: the stale read is a SIGSEGV, not garbage - the crash loop of
+          // 2026-11-24..29.  The pool drops its OWN oldest instead, so the only buffer it frees is one it
+          // owns exclusively, and its memory stays bounded by the cap.
+          free_.push_back(std::move(c));
+          if (free_.size() > cap_) free_.erase(free_.begin());
+      }
     ConvCheckpoint take() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!on_ || free_.empty()) return ConvCheckpoint{};
