@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -270,10 +271,11 @@ public:
     /// exactly the reuse it wanted.  0 parks every conversation, whatever its size.
     bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
-    size_t size() const { return entries_.size(); }
-    size_t evictions() const { return evictions_; }
+    size_t size() const { std::lock_guard<std::recursive_mutex> lk(mu_); return entries_.size(); }
+    size_t evictions() const { std::lock_guard<std::recursive_mutex> lk(mu_); return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         int64_t n = 0;
         for (const auto& e : entries_) n = std::max<int64_t>(n, (int64_t) e.live.ids.size());
         return n;
@@ -285,12 +287,14 @@ public:
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+                    std::lock_guard<std::recursive_mutex> lk(mu_);
         reuse_ = {};
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
         if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) reuse_ = {};
@@ -301,6 +305,7 @@ public:
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         ConversationKvReuse r = std::exchange(reuse_, {});
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
         int64_t same = 0;
@@ -311,14 +316,16 @@ public:
         return r;
     }
     size_t retained_bytes() const { return reuse_.bytes(); }
-    int64_t retained_tokens() const { return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
+    int64_t retained_tokens() const { std::lock_guard<std::recursive_mutex> lk(mu_); return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
     bool can_fit(size_t incoming, size_t held = 0) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
                entries_.size() < slots_ && bytes() <= budget_ - held - incoming;
     }
 
     template<class Token>
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
@@ -358,6 +365,7 @@ public:
     ///
     /// Returns the number of tokens the matching entry holds (0 when nothing matches).
     int64_t prefetch(const std::vector<int32_t>& prompt) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         size_t best_i = SIZE_MAX;
         int64_t best_n = 0;
         // The hint carries only the FIRST few thousand tokens of the prompt (a control line of the
@@ -431,6 +439,7 @@ public:
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         for (const auto& e : entries_) {
             if (e.cvec != cvec) continue;
             if (conversation_covers(e.live, ids, images)) return true;
@@ -441,6 +450,7 @@ public:
     }
 
     SavedConversation take(size_t index) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         SavedConversation out = std::move(entries_.at(index));
         bytes_ -= out.bytes();
         erase(index);
@@ -456,6 +466,7 @@ public:
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
     bool borrows(const Match& m) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
@@ -467,11 +478,13 @@ public:
     // The entry with this identity: its index (SIZE_MAX: gone), or the entry itself (nullptr: gone; the pointer is
     // valid until the cache changes).
     size_t index_of(uint64_t serial) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         for (size_t i = 0; i < entries_.size(); ++i)
             if (serials_[i] == serial) return i;
         return SIZE_MAX;
     }
     const SavedConversation* find(uint64_t serial) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         const size_t i = index_of(serial);
         return i == SIZE_MAX ? nullptr : &entries_[i];
     }
@@ -479,15 +492,16 @@ public:
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a
     // moment ago keeps its place.
-    void guard(uint64_t serial) { guarded_ = serial; guard_blocked_ = false; }
-    void unguard() { guarded_ = 0; }
-    bool guard_blocked() const { return guard_blocked_; }
-    size_t borrowed() const { return borrowed_; }
-    void count_borrow() { ++borrowed_; }
+    void guard(uint64_t serial) { std::lock_guard<std::recursive_mutex> lk(mu_); guarded_ = serial; guard_blocked_ = false; }
+    void unguard() { std::lock_guard<std::recursive_mutex> lk(mu_); guarded_ = 0; }
+    bool guard_blocked() const { std::lock_guard<std::recursive_mutex> lk(mu_); return guard_blocked_; }
+    size_t borrowed() const { std::lock_guard<std::recursive_mutex> lk(mu_); return borrowed_; }
+    void count_borrow() { std::lock_guard<std::recursive_mutex> lk(mu_); ++borrowed_; }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
@@ -514,6 +528,7 @@ public:
     // to the kernel at once - the next admission check reads it back from /proc/meminfo.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
     bool evict_oldest() {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
@@ -528,6 +543,7 @@ public:
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
     size_t clear() {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         const size_t n = entries_.size();
         entries_.clear();
         serials_.clear();
@@ -564,6 +580,7 @@ public:
     /// older copy ages out on its own (the budget's oldest-first eviction).
     size_t drop_superseded_keeping_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                                               std::lock_guard<std::recursive_mutex> lk(mu_);
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -594,6 +611,7 @@ public:
 
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                               std::lock_guard<std::recursive_mutex> lk(mu_);
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -626,6 +644,7 @@ public:
     // given chain does not hold.  Nothing is changed.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                               std::lock_guard<std::recursive_mutex> lk(mu_);
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -652,6 +671,7 @@ public:
     /// prefix, and the conversation only appends, so the copy stays usable for the reuse it was made for.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                    std::lock_guard<std::recursive_mutex> lk(mu_);
         size_t longest = 0;
         for (const auto& e : entries_) {
             if (e.cvec != cvec) continue;
@@ -668,6 +688,7 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         // keep the richer entries: the conversation only appends, so the older copy and the
@@ -682,11 +703,21 @@ public:
 
 private:
     void erase(size_t index) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    // The cache is used from TWO threads: the control path (the main loop: a queued request's
+    // prefetch, a restore) and the read thread (the park: put, drop_superseded, the evictions).
+    // Before this lock, prefetch() walked entries_ and TOUCHED a parked conversation's running
+    // state while the read thread's park freed exactly that buffer: a >= 8 MiB vector is mmap'd,
+    // so a freed one is UNMAPPED and the stale touch is a SIGSEGV, not garbage - the crash loop
+    // of 2026-11-24..29 (the third site, after the segment's capacity and the staged copy).
+    // Recursive: put() calls make_room() -> evict_oldest() -> erase(), take() calls erase(),
+    // find() calls index_of().
+    mutable std::recursive_mutex mu_;
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
