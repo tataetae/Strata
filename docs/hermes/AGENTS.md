@@ -4787,3 +4787,73 @@ conversation cache → every chat goes cold again), and where the backtrace is.
 - Never write to `clara-serv-01` as `deploy`; Nextcloud is the file interface.
 - **Do not re-blacklist `gpu_unlock`** — it is measured at **-41 % wall time** on this box. The
   kernel taint from the unsigned module is accepted.
+
+
+## 2026-11-29 14:00 → 15:00 — the busy refusal the engine writes INTO the stream, and the supervisor v2
+
+**The bug that killed every bot turn on 2026-11-29 14:16-14:38 was the engine's half-committed 503.**
+When it cannot admit a request, the serve layer has **already answered `200 OK` + `text/event-stream`
+one empty role chunk** and THEN writes its refusal into the same body:
+
+```
+data: {"id":"chatcmpl-…","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+HTTP/1.0 503 Service Unavailable
+Content-Type: application/json
+Retry-After: 5
+Content-Length: 120
+
+{"error": {"type": "server_error", "message": "the engine's batch slots are not free right now; try again in a moment"}}
+```
+
+A client sees a stream that ends with **no text and no `finish_reason`** → `EmptyStreamError` → it retries →
+refused again. Measured: **20+ requests in 34 s** from the proxy, and both bot turns died mid-way with
+`This turn did not complete` (`display_kind='failed_turn'`, so the model never re-reads them - the row is
+display-only). The engine's own `GpuBusy` is raised at `serve/server.py:2303`, long after `_sse()` sent the
+headers; the `responses` path checks it *before* committing, the chat path does not.
+
+**Fixed at the clamp proxy (`strata_clamp_proxy.py`, no engine restart):** before any header goes to the
+client it peels the first `read1()` chunk(s) of an SSE response and, if they carry that blob
+(`_BUSY_RE`: `"type":"server_error"` / `HTTP/1.x 50x` / `batch slots are not free`), it closes the upstream and
+**retries the whole request** (up to `STRATA_CONNECT_RETRY_SECONDS`, 1800 s). `read1` and not `read`: `read(n)`
+blocks for n bytes and would stall a normal stream. A cut upstream stream is also closed well-formed now
+(synthetic `finish_reason: "stop"` + `[DONE]`) instead of looking like a provider failure.
+**Not done, needs a serve-layer change + restart: check the admission before `_sse()`.**
+
+**The BYIELD give-way does NOT go away with `STRATA_PIPED_READ_PIECE=0`.** The writer is
+`serve/server.py::ask()` → `_shorter_waiting(plen)` = *any waiting prompt with `len*2 <= plen`*, capped at
+`YIELDS_MAX = 2` per request. Hermes's auxiliary calls (10-16 k) are "shorter" than a bot's 64-97 k read, so
+an aux call preempts a bot's read. The serve layer then **resumes the yield itself** (`if not cont and
+self._yielded … : continue`), so a yield alone is invisible to the client - the client-visible failure was
+the busy blob above, not the yield. Keep them separate when reading the log.
+
+**Supervisor v2** (`~/.hermes/scripts/strata_supervisor.py`, `strata-supervisor.timer`, every 30 min):
+- reads the counters from the **engine log**, never `/metrics` — under load `/metrics` queues behind the
+  control lines and **did not return in 40 s** (a hang, not a slow answer);
+- counts `fatal signal` and `non-finite logits` **per engine start** (the wrapper appends across restarts, so a
+  cumulative count says nothing about the running build);
+- alerts: not loaded, child < 10 min old, new fatal, evictions > 0, queue > 8, reuse < 60 %, MemAvailable
+  < 3 GiB, proxy/hindsight down; strips failure-artifact turns; re-warms when reuse < 75 %.
+
+**Warm-up gate:** `warm_profiles.py` now exits when the last 60 prompt reads already reuse ≥ 75 %, and
+`--force` overrides. The 4×/day timer used to replay four heads (root 298 s, plc 217 s, sm 94 s,
+opencode 55 s ≈ 11 min of engine time) **even when they were already parked** — i.e. in the middle of the
+working day. When warm it is now a no-op.
+
+**Keep-busy for the overnight** (`strata_keepbusy.py` + `strata-keepbusy.timer`, 14:45–22:30 UTC): retains ONE
+durable memory at a time into the Hindsight bank, only after two `/queue` samples with `in_flight == 0`, and
+runs the one-time `POST /v1/default/banks/hermes/consolidation/recover` for the 34 failed consolidations.
+Hindsight's LLM traffic already goes through the priority gate (:8082), so a chat turn never waits behind it.
+`POST /memories` needs a **long** client timeout: 30 s cancels it server-side (`[RETAIN CANCELLED] … client
+disconnected`) even though extraction had started.
+
+**How to reset a bot chat** (`/new` is refused on one): rename+archive the active `Bot Chat` row (that frees
+the title, `get_by_title` has no archived filter) → `deliver_to_live_owner` creates a fresh session → start its
+turn with `POST /api/sessions/<id>/chat` (root) or `/p/<profile>/api/sessions/<id>/chat`. **A profile's
+api_server answers 401 unless `API_SERVER_KEY` is in that profile's `.env`** (software and plc were missing it;
+added, backups `*.bak-<stamp>-apikey`). Do not also POST a "begin now" kick after a delivery: it becomes a
+second user message and a second turn.
+
+**Measured again today** (2 slots, k8v4, 512 K ctx, 11 043 expert slots, chunk 6 656): cold read 54-56 k =
+**122-140 s** (380-460 tok/s); warm turn (56 k reused) **6-33 s**; park **150-400 ms**; live restore of
+64-90 k tokens **145-200 ms**; engine load after a restart **≈ 6.5 min**; 0 evictions, 0 fatal, 0 NaN
+since the 14:26 start. Memory: MemAvailable 14 GiB, PSI 0.00, engine cgroup 91.7 of 94.5 GB (high 88 GiB).

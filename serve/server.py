@@ -339,6 +339,49 @@ ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 
 
 # ------------------------------------------------------------------------------------------------ engines
+PRE_MIN_TOKENS = int(os.environ.get("STRATA_PRE_MIN_TOKENS", "8192") or 0)
+
+
+def prefetch_has_room() -> bool:
+    """False when the engine's own cgroup is short of room.
+
+    A PRE page-touch faults a parked conversation's pages back in from the NVMe swap; under pressure
+    that becomes a swap-in storm competing with the request it was meant to speed up.  The right
+    signal is the engine cgroup's headroom (MemoryHigh - MemoryCurrent), not the host's MemAvailable:
+    at 04:52 the host showed 21.8 GiB while the engine had 376 MiB left under its high.
+    """
+    try:
+        if float(os.environ.get("STRATA_PRE_PRESSURE_GUARD", "1") or 0) <= 0:
+            return True
+        try:
+            base = "/sys/fs/cgroup/system.slice/strata-iq3s-server.service"
+            high = int(open(base + "/memory.high").read().strip())
+            cur = int(open(base + "/memory.current").read().strip())
+            if high > 0 and (high - cur) // (1 << 20) < int(os.environ.get("STRATA_PRE_MIN_HEADROOM_MIB", "2048")):
+                return False
+        except OSError:
+            try:
+                for line in open("/proc/meminfo"):
+                    if line.startswith("MemAvailable:"):
+                        if int(line.split()[1]) // 1024 < int(os.environ.get("STRATA_PRE_MIN_AVAIL_MIB", "2048")):
+                            return False
+                        break
+            except OSError:
+                pass
+        try:
+            for line in open("/proc/pressure/memory"):
+                if line.startswith("some"):
+                    parts = dict(kv.split("=") for kv in line.split()[1:])
+                    if float(parts.get("avg10", "0")) > float(os.environ.get("STRATA_PRE_MAX_PSI10", "25")):
+                        return False
+                    break
+        except OSError:
+            pass
+    except Exception:
+        return True
+    return True
+
+
 class Engine(Protocol):
     max_context: int
     def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
@@ -1506,7 +1549,9 @@ class StrataEngine:
 
         Best effort: a failure here must not fail the request.
         """
-        if not prompt:
+        if not prompt or len(prompt) < PRE_MIN_TOKENS:
+            return
+        if not prefetch_has_room():
             return
         # Only the first few thousand tokens: the hint identifies the conversation, and a control
         # line carrying a whole 300k-token prompt would be megabytes.
@@ -1741,7 +1786,19 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    # 2026-11-30: the give-way is OFF by default.  Measured: a 54 379-token read was preempted at
+    # 12 288 and again at 6 144 tokens by 40-token probes, and each preemption ended the client's
+    # stream with no finish_reason (Hermes: "truncated after 4 continuation attempts", then a
+    # retry that is preempted in turn).  STRATA_YIELDS_MAX=2 restores the old behaviour.
+    YIELDS_MAX = max(0, int(os.environ.get("STRATA_YIELDS_MAX", "0") or 0))   # #656
+    # Cadence for the give-way (2026-11-30).  A yield CANCELS the reading request; the client then
+    # re-sends it, and that retry is a NEW request with a fresh YIELDS_MAX budget - so without a
+    # cooldown the same conversation yields on every attempt and never finishes ("always giving
+    # way").  One yield per conversation per cooldown, and never two asks back to back.
+    YIELD_COOLDOWN_S = float(os.environ.get("STRATA_YIELD_COOLDOWN_S", "300") or 0)
+    YIELD_MIN_INTERVAL_S = float(os.environ.get("STRATA_YIELD_MIN_INTERVAL_S", "10") or 0)
+    _yield_last: dict = {}
+    _yield_asked_at = 0.0
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
@@ -1826,6 +1883,25 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
+    def _may_yield(self, prompt) -> bool:
+        """May this request give way NOW?  True only when its conversation has not given way inside
+        YIELD_COOLDOWN_S (a retry of the same prompt must not yield again) and the last ask was at
+        least YIELD_MIN_INTERVAL_S ago (never two asks back to back)."""
+        now = time.monotonic()
+        if now - self._yield_asked_at < self.YIELD_MIN_INTERVAL_S:
+            return False
+        key = hash(tuple(prompt[:64]))
+        if now - self._yield_last.get(key, 0.0) < self.YIELD_COOLDOWN_S:
+            return False
+        if len(self._yield_last) > 512:                     # prune; the dict must not grow forever
+            for k in [k for k, t in self._yield_last.items() if now - t > self.YIELD_COOLDOWN_S]:
+                self._yield_last.pop(k, None)
+        return True
+
+    def _note_yield(self, prompt) -> None:
+        self._yield_last[hash(tuple(prompt[:64]))] = time.monotonic()
+        self._yield_asked_at = time.monotonic()
+
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
@@ -1897,6 +1973,7 @@ class StrataEngine:
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                                self._may_yield(prompt) and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
@@ -1904,6 +1981,7 @@ class StrataEngine:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
+                                self._note_yield(prompt)      # start the cooldown: no second yield soon
                                 self._send(f"BYIELD {reserved}")
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp):
@@ -2032,7 +2110,8 @@ class StrataEngine:
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(len(prompt)) and self._may_yield(prompt)):
+                            self._note_yield(prompt)
                             self._send(f"BYIELD {slot}")
                             asked = True
 
@@ -6252,6 +6331,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             c["choices"][0]["logprobs"] = {key: got}
         return c
     calls = 0
+    ended_with_finish = [False]                    # (see the note after the loop)
+    last_finish = [None]                           # the finish_reason this request ended with
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
@@ -6299,6 +6380,16 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             if x.get("rejected_tool_calls"):
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
             yield last
+            ended_with_finish[0] = True
+            last_finish[0] = finish
+    # 2026-11-30 instrumentation: a request that leaves this loop WITHOUT emitting its finish chunk is
+    # the "1 generated then EOF" symptom Hermes reports as truncation.  One line names it.
+    # One line per request: what it ended with and how much it produced.  "finish=length generated=1"
+    # on a 70 k prompt is the one-token symptom; "finish=stop generated=1" is a genuinely short answer.
+    sys.stderr.write("strata serve: request end finish=%s generated=%d kept=%d max_new=%d%s\n"
+                     % (last_finish[0] if ended_with_finish[0] else "NONE", len(out), calls, int(max_new),
+                        "" if ended_with_finish[0] else " (no finish chunk)"))
+    sys.stderr.flush()
 
 
 def _is_json(text: str) -> bool:
